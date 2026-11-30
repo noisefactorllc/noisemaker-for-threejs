@@ -1,6 +1,6 @@
 {
-  "version": "1.5.26",
-  "source": "f4a1382a1dc863bebe5a3204acfdec425a19c983",
+  "version": "1.5.30",
+  "source": "96f336c69a6a2f1e2b0cf47528068919318c9033",
   "baseline": "478f94eae7ebe34116dfc661ac52b373b884008b",
   "overrides": {
     "shaders/src/lang/parser.js": {
@@ -17,7 +17,7 @@
     },
     "shaders/src/runtime/expander.js": {
       "inputSha256": "ee07eedd35e5efa9924dc1a85affba561a63d438388da896120f3a062f54c3fa",
-      "outputSha256": "7cd3e4bc447b8c754a8495874cbcecc30337947b52061c5b9765bf17eacb63bc"
+      "outputSha256": "b82900c6c054eca7bb024844f844802f420659d3071c49f1943055cc9a4ee221"
     },
     "shaders/src/runtime/compiler.js": {
       "inputSha256": "38a0f120c90200555600356efe1cb1d61391e78e8609631624898a8b87abc071",
@@ -25,7 +25,7 @@
     },
     "shaders/src/runtime/pipeline.js": {
       "inputSha256": "5bbf1a206356a9aab01fe53791d7c0b09dc7c0679f41d0db4a02934cf580fdd7",
-      "outputSha256": "b701e47afe0a3bbc1a4f6ca36b63306ce17b4919771cefc005e2a84e83711200"
+      "outputSha256": "c73b30ec0043f8c83668814c889653a20164fc1c835edde5b321ddb4299e1ce6"
     },
     "shaders/src/renderer/canvas.js": {
       "inputSha256": "88562e975e699bfc27d42349a5b1febb2bddcb498b64c6c477f3c4b827d1510d",
@@ -33,11 +33,11 @@
     },
     "shaders/src/runtime/backends/webgl2.js": {
       "inputSha256": "5fc082e03c6b8435a3dc99f8ea72c1793991c6db893a5929aa1a231538df243a",
-      "outputSha256": "82fe3619b99d379965fdbe98caaf94b5ea1ed85ca5037ad8522ec5ca626d7ce2"
+      "outputSha256": "f458559bb2644ce1d1da04b0be8a9827a7b94c3d665d49e5f304b515340220da"
     },
     "shaders/src/runtime/backends/webgpu.js": {
       "inputSha256": "4eba9ecca020406997520eb87d93154a787decfb5108dd210cf5fed508dcd159",
-      "outputSha256": "2f79ed9d86351f8fec20efbf46a7811e4dba4dac610ded20788831d39cdaa6e8"
+      "outputSha256": "7fba4ca226aaf23d1dde6e685d28fc707ab938eccf846290bddd8105abe56368"
     }
   },
   "inputs": {
@@ -56,7 +56,7 @@
     "shaders/src/lang/enums.js": "ccf4177aace3e6ef7a6491c5e9a3ba48a0b15306199ce768fc4c533b3f0f715a",
     "shaders/src/lang/error-formatter.js": "6b36056f5b33c8bcbc0ef99d10c27daec9d4285f28f12e0cfb15f2b6c1ee5a4d",
     "shaders/src/lang/index.js": "fcdd7ff38c36cbf9af492e7dbbe8f38774888837146cbb8e43cbc1193a8ad6d6",
-    "shaders/src/lang/lexer.js": "8959ff9472f5b05f94f158572a68efaf9fb92a0255b4aa07fb83b3c88917b7df",
+    "shaders/src/lang/lexer.js": "cd8aed38b675db7420296cb37847deac7fabd75821e99463adefe5b761ae0783",
     "shaders/src/lang/ops.js": "d83888f732cabc719dd112a97b3db53a849e2c50e734068357c22804accc7f9c",
     "shaders/src/lang/paramAliases.js": "426cc1764557ad66fefa0292a543ec7d7697030967e265215d97411f45db20cc",
     "shaders/src/lang/parser.js": "b9d3905ed65c8dd0654e311277ab6604813257de1c091135490272fba20dcce5",

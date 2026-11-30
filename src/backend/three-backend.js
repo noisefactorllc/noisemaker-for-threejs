@@ -677,8 +677,25 @@ export class ThreeBackend extends Backend {
 
     this.mesh.material = material
     this.renderer.setRenderTarget(this.resolveOutputTarget(pass, state))
+    this.applyPassViewportAndClear(pass)
     this.renderer.render(this.scene, this.camera)
     this.renderer.setRenderTarget(null)
+  }
+
+  // Mirror the reference WebGL2 executePass viewport and clear: an authored
+  // pass viewport (pipeline-resolved numbers take precedence over a raw spec)
+  // applies to texture outputs and screen, and pass.clear clears the bound
+  // colour attachments to transparent black for effect and scene passes
+  // (matching WebGPU's render-pass colour loadOp). autoClear is off, so the
+  // explicit clear is the only one.
+  applyPassViewportAndClear(pass) {
+    const gl = this.gl
+    const viewport = pass.viewportResolved || pass.viewport
+    if (viewport) gl.viewport(viewport.x, viewport.y, viewport.w, viewport.h)
+    if (pass.clear) {
+      gl.clearColor(0, 0, 0, 0)
+      gl.clear(gl.COLOR_BUFFER_BIT)
+    }
   }
 
   // Resolve an output id (handling global-surface write resolution) to its texture info.
@@ -728,6 +745,7 @@ export class ThreeBackend extends Backend {
       const glTex = this.renderer.properties.get(outInfos[i].texture).__webglTexture
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, glTex, 0)
     }
+    this.applyPassViewportAndClear(pass)
     this.renderer.render(this.scene, this.camera) // writes to our re-attached textures
     this.renderer.setRenderTarget(null)
   }
@@ -755,6 +773,7 @@ export class ThreeBackend extends Backend {
     scene.clear()
     scene.add(drawObj)
     this.renderer.setRenderTarget(this.resolveOutputTarget(pass, state))
+    this.applyPassViewportAndClear(pass)
     this.renderer.render(scene, this.camera)
     this.renderer.setRenderTarget(null)
   }
@@ -1105,6 +1124,7 @@ export class ThreeBackend extends Backend {
     if (target) this.ensureMeshDepth(target)
     gl.depthMask(true)
     gl.clear(gl.DEPTH_BUFFER_BIT)
+    this.applyPassViewportAndClear(pass)
     this.renderer.render(scene, this.camera)
     if (target) {
       const fbo = this.renderer.properties.get(target).__webglFramebuffer

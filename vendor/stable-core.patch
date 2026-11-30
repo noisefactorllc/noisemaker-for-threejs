@@ -1007,15 +1007,14 @@
 @@ -678,6 +678,9 @@
                  for (const [argName, arg] of Object.entries(step.args)) {
                      const isObjectArg = arg !== null && typeof arg === 'object'
--
-+
+ 
 +                    // The element id names the element; it is no uniform
 +                    if (argName === '_id') continue
 +
                      // Skip surface arguments (already processed in first pass)
                      if (isTextureArg(arg)) {
                          continue
-@@ -756,7 +759,7 @@
+@@ -756,14 +759,15 @@
                      conditions: passDef.conditions,
                      workgroups: passDef.workgroups,
                      storageBuffers: passDef.storageBuffers,
@@ -1024,23 +1023,31 @@
                      // Pass labels and per-pass execution controls are
                      // copied verbatim. `name`/`type` stay queryable metadata
                      // (backend shader-kind dispatch remains source-derived);
-@@ -846,6 +849,9 @@
-                 if (step.args) {
+                     // `viewport` is resolved to backend x/y/w/h numbers by
+-                    // Pipeline.resolvePassViewport(); `clear` drives the
+-                    // WebGPU render-pass loadOp; `samplerTypes` selects
+-                    // per-binding samplers in the WebGPU backend.
++                    // Pipeline.resolvePassViewport(); `clear` clears render-pass
++                    // colour output attachments to transparent black on both
++                    // WebGL2 and WebGPU; `samplerTypes` selects per-binding
++                    // samplers in the WebGPU backend.
+                     name: passDef.name,
+                     type: passDef.type,
+                     clear: passDef.clear,
+@@ -847,6 +851,9 @@
                      for (const [argName, arg] of Object.entries(step.args)) {
                          const isObjectArg = arg !== null && typeof arg === 'object'
-+
+ 
 +                        // The element id names the element; it is no uniform
 +                        if (argName === '_id') continue
--
 +
                          // Skip texture arguments (handled in inputs)
                          if (isTextureArg(arg)) {
-@@ -1070,6 +1076,50 @@
-                             pass.inputs[uniformName] = `${nodeId}_${texRef}`
-                         }
+                             continue
+@@ -1072,6 +1079,50 @@
                      }
-+                }
-+
+                 }
+ 
 +                // Map storage texture targets into the same virtual namespace as
 +                // sampled inputs and render outputs. Portable definitions name
 +                // effect-local textures, while backends consume scoped IDs.
@@ -1083,10 +1090,11 @@
 +                    // storage outputs. Do not mask the latter with the empty
 +                    // render-output map created for every pass.
 +                    if (!passDef.outputs) delete pass.outputs
-                 }
--
++                }
 +
                  // Map Outputs
+                 if (passDef.outputs) {
+                     for (const [attachment, texRef] of Object.entries(passDef.outputs)) {
 --- a/shaders/src/runtime/compiler.js
 +++ b/shaders/src/runtime/compiler.js
 @@ -72,7 +72,7 @@
@@ -1165,8 +1173,7 @@
 +export function evaluateMidi(config, midiState, currentTime, min = config.min, max = config.max,
      sensitivity = config.sensitivity) {
      if (config._invalid || !midiState) return min
--
-+
+ 
 @@ -496,7 +496,7 @@
   * @param {import('./external-input.js').AudioState} audioState - Current audio state
   * @returns {number} The evaluated value in min..max range
@@ -1175,13 +1182,11 @@
 +export function evaluateAudio(config, audioState, min = config.min, max = config.max) {
      if (config._invalid) return min
      if (!audioState) return min
--
-+
+ 
 @@ -546,6 +546,24 @@
      if (typeof sink?.onError === 'function') sink.onError(error)
  }
--
-+
+ 
 +/**
 + * Turn the rows of a read-back image over in place: its last row becomes its
 + * first.
@@ -1214,8 +1219,7 @@
 @@ -1678,12 +1697,15 @@
                  const storageId = this._textureAliases.get(texId)
                  if (storageId && storageId !== texId) continue
--
-+
+ 
 -                // Reuse only when dimensions, format, and depth all match.
 +                // Reuse only when dimensions, format, and depth all match, and
 +                // the texture's usage covers the spec's (a recompile can make a
@@ -1230,13 +1234,10 @@
                      // For 3D textures, also check depth
                      if (!spec.is3D || existingTex.depth === this.resolveDimension(spec.depth, width, uniforms)) {
                          continue  // No change needed
-@@ -1712,6 +1734,21 @@
-         }
-         this.applyTextureAliases()
-         this.refreshMipTargets()
-+    }
-+
-+    /**
+@@ -1715,6 +1737,21 @@
+     }
+ 
+     /**
 +     * Whether a backend texture was created with every usage a spec asks for.
 +     * WebGPU records its usage flags; a backend that records none (WebGL2)
 +     * covers any usage.
@@ -1249,13 +1250,14 @@
 +            typeof this.backend.resolveUsage !== 'function') return true
 +        const needed = this.backend.resolveUsage(usage)
 +        return (texture.usage & needed) === needed
-     }
--
++    }
 +
-     /**
++    /**
+      * Build the pooling plan consumed from the analyzer's physical allocation
+      * map (graph.allocations, produced by allocateResources()). Returns a Map
+      * of virtualId -> storageId for every poolable texture; members of a
 @@ -1949,7 +1986,8 @@
--
-+
+ 
      /**
       * Render the current graph once per cube face into 6 face pixel buffers.
 -     * Faces are ordered +X,-X,+Y,-Y,+Z,-Z (GL cubemap order).
@@ -1296,10 +1298,6 @@
 -            const surface = this.surfaces.get(outputSurface)
 -            if (!surface) {
 -                throw new Error(`renderCubemap: output surface "${outputSurface}" not found — the composition must write its cubemap-renderer result to it (e.g. .renderCubemapSurface().write(${outputSurface}))`)
--            }
--            this._cubeFaces[face] = await this.backend.readPixels(surface.read)
--        }
--        if (prevW !== size || prevH !== size) this.resize(prevW, prevH)
 +        try {
 +            for (let face = 0; face < 6; face++) {
 +                if (yieldBetweenFaces) {
@@ -1327,21 +1325,21 @@
 +                // WebGPU holds a surface bottom row first and reads it back as
 +                // it holds it. WebGL2's readback is already top row first.
 +                this._cubeFaces[face] = this.backend.getName() === 'WebGPU' ? reverseRows(pixels) : pixels
-+            }
+             }
+-            this._cubeFaces[face] = await this.backend.readPixels(surface.read)
 +        } finally {
 +            // In a finally: a face that throws — a missing surface, a failed
 +            // readback, a scene hook that rejected — must not strand the canvas
 +            // at export resolution until something else happens to resize it.
 +            if (prevW !== size || prevH !== size) this.resize(prevW, prevH)
-+        }
+         }
+-        if (prevW !== size || prevH !== size) this.resize(prevW, prevH)
          return this._cubeFaces
      }
--
-+
+ 
 @@ -2011,7 +2057,10 @@
          }
--
-+
+ 
          // Clamp volumeSize so the 3D volume atlas (volumeSize × volumeSize²)
 -        // fits the device's max texture size — see clampVolumeSize().
 +        // fits the device's max texture size — see clampVolumeSize(). A chain
@@ -1351,20 +1349,66 @@
          if (this.isVolumeSizeUniform(name) && typeof value === 'number') {
              value = this.clampVolumeSize(value)
          }
+@@ -2199,9 +2248,9 @@
+      * @param {number} screenSize - Screen dimension for relative specs
+      * @param {object} [uniforms] - Current uniform values for param references
+      */
+-    resolveDimension(spec, screenSize, uniforms = {}) {
++    resolveDimension(spec, screenSize, uniforms = {}, { min = 1 } = {}) {
+         if (typeof spec === 'number') {
+-            return Math.max(1, Math.floor(spec))
++            return Math.max(min, Math.floor(spec))
+         }
+ 
+         // 'input' and 'resolution' are validator-accepted dimension keywords
+@@ -2214,7 +2263,7 @@
+ 
+         if (typeof spec === 'string' && spec.endsWith('%')) {
+             const percent = parseFloat(spec)
+-            return Math.max(1, Math.floor(screenSize * percent / 100))
++            return Math.max(min, Math.floor(screenSize * percent / 100))
+         }
+ 
+         if (typeof spec === 'object') {
+@@ -2260,7 +2309,7 @@
+                     }
+                 }
+ 
+-                return Math.max(1, Math.floor(value))
++                return Math.max(min, Math.floor(value))
+             }
+ 
+             // Handle screen-divide spec: { screenDivide: 'zoom' }
+@@ -2268,7 +2317,7 @@
+             if (spec.screenDivide !== undefined) {
+                 let divisor = uniforms[spec.screenDivide] ?? spec.default ?? 1
+                 if (!Number.isFinite(Number(divisor))) divisor = spec.default ?? 1
+-                return Math.max(1, Math.round(screenSize / divisor))
++                return Math.max(min, Math.round(screenSize / divisor))
+             }
+ 
+             // Handle scale-based spec
+@@ -2282,7 +2331,7 @@
+                         computed = Math.min(spec.clamp.max, computed)
+                     }
+                 }
+-                return Math.max(1, computed)
++                return Math.max(min, computed)
+             }
+         }
+ 
 @@ -2324,6 +2373,7 @@
       */
      syncTime(time) {
          this.lastTime = time
 +        this._hasTimeReference = true
      }
--
-+
+ 
      /**
 @@ -2339,14 +2389,10 @@
              return
          }
--
-+
+ 
 -        // Handle deltaTime carefully - time is normalized 0-1 and wraps
 -        // When time wraps from ~1 to ~0, use a small positive delta instead of negative
 -        let deltaTime = this.lastTime > 0 ? time - this.lastTime : 0
@@ -1377,10 +1421,20 @@
 +        let deltaTime = this._hasTimeReference ? time - this.lastTime : 0
 +        if (deltaTime < 0) deltaTime += 1
 +        this.syncTime(time)
--
-+
+ 
          // Update global uniforms
          this.updateGlobalUniforms(time, deltaTime)
+@@ -2731,8 +2777,8 @@
+ 
+         const box = cacheHolder._viewportBox
+         const uniforms = pass.uniforms || {}
+-        box.x = this.resolveDimension(spec.x ?? 0, this.width, uniforms)
+-        box.y = this.resolveDimension(spec.y ?? 0, this.height, uniforms)
++        box.x = this.resolveDimension(spec.x ?? 0, this.width, uniforms, { min: 0 })
++        box.y = this.resolveDimension(spec.y ?? 0, this.height, uniforms, { min: 0 })
+         const widthSpec = spec.w ?? spec.width
+         const heightSpec = spec.h ?? spec.height
+         box.w = widthSpec !== undefined ? this.resolveDimension(widthSpec, this.width, uniforms) : this.width
 --- a/shaders/src/renderer/canvas.js
 +++ b/shaders/src/renderer/canvas.js
 @@ -1812,6 +1812,11 @@
@@ -1451,7 +1505,7 @@
              console.error('[Canvas] Failed to parse OBJ:', err)
 --- a/shaders/src/runtime/backends/webgl2.js
 +++ b/shaders/src/runtime/backends/webgl2.js
-@@ -446,11 +446,17 @@
+@@ -446,12 +446,18 @@
              if (existing.width !== width || existing.height !== height) {
                  gl.bindRenderbuffer(gl.RENDERBUFFER, existing.buffer)
                  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height)
@@ -1461,30 +1515,27 @@
              }
              return
          }
-+
+ 
 +        // executePass binds the target FBO before calling this and draws right
 +        // after, so the caller's binding has to survive. Finishing on null sent
 +        // that draw to the default framebuffer instead.
 +        const previousFramebuffer = gl.getParameter(gl.FRAMEBUFFER_BINDING)
--
 +
          // Create new depth renderbuffer
          const depthBuffer = gl.createRenderbuffer()
+         gl.bindRenderbuffer(gl.RENDERBUFFER, depthBuffer)
 @@ -467,7 +473,7 @@
              console.warn(`[ensureDepthBuffer] FBO incomplete after adding depth: ${status}`)
          }
--
-+
+ 
 -        gl.bindFramebuffer(gl.FRAMEBUFFER, null)
 +        gl.bindFramebuffer(gl.FRAMEBUFFER, previousFramebuffer)
          gl.bindRenderbuffer(gl.RENDERBUFFER, null)
--
-+
+ 
          this.depthBuffers.set(fbo, { buffer: depthBuffer, width, height })
 @@ -778,10 +784,17 @@
      }
--
-+
+ 
      /**
 -     * Read pixels from a texture for testing/parity diffing. Mirrors
 -     * WebGPUBackend.readPixels(): returns top-down RGBA8 (0-255) regardless of the
@@ -1537,7 +1588,7 @@
              gl.deleteFramebuffer(fbo)
              this.fbos.delete(id)
          }
-@@ -844,9 +874,29 @@
+@@ -844,12 +874,32 @@
              }
          }
          for (const mrtId of mrtToDelete) {
@@ -1547,9 +1598,9 @@
 +            gl.deleteFramebuffer(mrtFbo)
              this.fbos.delete(mrtId)
          }
-+    }
-+
-+    /**
+     }
+ 
+     /**
 +     * Release the depth renderbuffer attached to an FBO, if any.
 +     *
 +     * depthBuffers is keyed by the WebGLFramebuffer object itself, so deleting
@@ -1565,18 +1616,64 @@
 +        if (!depth) return
 +        this.gl.deleteRenderbuffer(depth.buffer)
 +        this.depthBuffers.delete(fbo)
-     }
--
++    }
 +
-     /**
-@@ -1493,1 +1543,2 @@
++    /**
+      * Clear a texture to transparent black.
+      * Used to clear surfaces when chains are deleted.
+      * @param {string} id - Texture ID
+@@ -1335,24 +1385,24 @@
+             gl.drawBuffers(drawBuffers)
+         }
+ 
+-        // Set viewport
+-        if (viewportTex) {
++        // Set viewport: honor authored pass viewport (pipeline-resolved numbers
++        // take precedence over a raw spec) for both texture outputs and screen,
++        // falling back to target texture dimensions or the drawing buffer.
++        const viewport = effectivePass.viewportResolved || effectivePass.viewport
++        if (viewport) {
++            gl.viewport(viewport.x, viewport.y, viewport.w, viewport.h)
++        } else if (viewportTex) {
+             gl.viewport(0, 0, viewportTex.width, viewportTex.height)
+         } else {
+-            // Authored viewport resolution: the pipeline-resolved
+-            // numbers take precedence over a raw spec; a manually supplied
+-            // numeric viewport keeps its legacy direct read.
+-            const viewport = effectivePass.viewportResolved || effectivePass.viewport
+-            if (viewport) {
+-                gl.viewport(viewport.x, viewport.y, viewport.w, viewport.h)
+-            } else {
+-                gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight)
+-            }
++            gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight)
+         }
+ 
+-        // DEBUG: Clear to random color to verify FBO write
+-        // gl.clearColor(Math.random(), Math.random(), Math.random(), 1.0)
+-        // gl.clear(gl.COLOR_BUFFER_BIT)
++        // Clear bound colour attachments to transparent black when requested,
++        // matching WebGPU's render-pass colour loadOp for both effect and scene passes.
++        if (effectivePass.clear) {
++            gl.clearColor(0, 0, 0, 0)
++            gl.clear(gl.COLOR_BUFFER_BIT)
++        }
+ 
+         // Bind input textures
+         this.bindTextures(effectivePass, program, state)
+@@ -1490,7 +1540,8 @@
+                 if (typeof uniformValue === 'number' && uniformValue > 0) {
+                     count = uniformValue
+                 }
 -            } else if (count === 'auto' || count === 'input') {
 +            }
 +            if (count === 'auto' || count === 'screen' || count === 'input') {
+                 // Derive vertex count from mesh position texture
+                 let refTex = null
+                 if (effectivePass.inputs) {
 @@ -1586,7 +1637,7 @@
          }
--
-+
+ 
          // If outputs exist but use compute conventions (outputBuffer -> fragColor)
 -        if (pass.outputs) {
 +        if (pass.outputs && Object.keys(pass.outputs).length > 0) {
@@ -1586,29 +1683,25 @@
 @@ -1653,11 +1704,15 @@
                  texture = this.defaultTexture
              }
--
-+
+ 
 -            // Check if this is a 3D texture
 +            // Select the texture target from the registered texture shape.
              const is3D = texInfo?.is3D
 +            const isCube = texInfo?.cube
--
-+
+ 
              gl.activeTexture(gl.TEXTURE0 + unit)
 -            gl.bindTexture(is3D ? gl.TEXTURE_3D : gl.TEXTURE_2D, texture || null)
 +            gl.bindTexture(
 +                is3D ? gl.TEXTURE_3D : (isCube ? gl.TEXTURE_CUBE_MAP : gl.TEXTURE_2D),
 +                texture || null
 +            )
--
-+
+ 
              // Bind sampler uniform
              const uniform = program.uniforms[samplerName]
 @@ -1901,6 +1956,34 @@
          }
      }
--
-+
+ 
 +    /**
 +     * Resolve once the GL pipeline has retired all submitted work.
 +     *
@@ -1640,17 +1733,21 @@
      present(textureId) {
          const gl = this.gl
          const tex = this.textures.get(textureId)
-@@ -2112,1 +2195,1 @@
+@@ -2109,7 +2192,7 @@
+             'one-minus-dst-alpha': gl.ONE_MINUS_DST_ALPHA
+         }
+ 
 -        return factors[factor] || gl.ONE
 +        return factors[factor] ?? gl.ONE
+     }
+ 
+     getName() {
 --- a/shaders/src/runtime/backends/webgpu.js
 +++ b/shaders/src/runtime/backends/webgpu.js
-@@ -118,6 +118,90 @@
-     // Normalized number
-     const f = 1 + mantissa / 1024
+@@ -120,6 +120,90 @@
      return (sign ? -1 : 1) * f * Math.pow(2, exponent - 15)
-+}
-+
+ }
+ 
 +/** How many distinct viewport sizes keep a depth texture alive. */
 +const DEPTH_TEXTURE_CACHE_LIMIT = 4
 +
@@ -1733,15 +1830,15 @@
 +    const structBody = extractWgslStructBody(cleaned, typeMatch[1])
 +    if (!structBody) return 1
 +    return (structBody.match(/@location\s*\(/g) || []).length || 1
- }
--
++}
 +
  export class WebGPUBackend extends Backend {
+     constructor(device, context) {
+         super(device)
 @@ -137,9 +221,11 @@
              ? navigator.gpu.getPreferredCanvasFormat()
              : null
--
-+
+ 
 -        // Depth texture for 3D mesh rendering (created lazily)
 -        this.depthTexture = null
 -        this.depthTextureSize = { width: 0, height: 0 }
@@ -1750,15 +1847,13 @@
 +        // one command buffer; destroying the first depth target while those
 +        // commands are pending invalidates the entire submission.
 +        this.depthTextures = new Map()
--
-+
+ 
          // Uniform buffer pool for efficient buffer reuse
          this.uniformBufferPool = []
 @@ -1338,39 +1424,53 @@
          const fragmentEntryPoint = spec.fragmentEntryPoint || spec.entryPoint || DEFAULT_FRAGMENT_ENTRY_POINT
          const outputFormat = this.resolveFormat(spec?.outputFormat || 'rgba16float')
--
-+
+ 
 -        // Create initial pipeline
 -        //const _tBeforePipeline = performance.now()
 -        const pipeline = this.device.createRenderPipeline({
@@ -1792,8 +1887,7 @@
 +        // build is skipped. Single-output programs — every 2D effect — keep
 +        // it: it warms the shader before the first frame.
 +        const fragmentOutputCount = countFragmentOutputs(source, fragmentEntryPoint)
--
-+
+ 
          // Create pipeline cache for different output formats/blend modes
          const pipelineCache = new Map()
 -        const initialKey = this.getPipelineKey({
@@ -1837,8 +1931,7 @@
 +            })
 +            pipelineCache.set(initialKey, pipeline)
 +        }
--
-+
+ 
          const programInfo = {
              module: fragmentModule,
 @@ -1382,6 +1482,9 @@
@@ -1877,7 +1970,21 @@
                  bindingType = 'texture'
              } else if (typeDecl === 'sampler') {
                  bindingType = 'sampler'
-@@ -2344,24 +2449,64 @@
+@@ -2272,9 +2377,10 @@
+             colorAttachments
+         })
+ 
+-        // Set viewport from first output texture
+-        if (viewportTex) {
+-            passEncoder.setViewport(0, 0, viewportTex.width, viewportTex.height, 0, 1)
++        // Set viewport (honoring authored pass viewport when declared, else first output texture)
++        const viewport = this.resolveViewport(pass, viewportTex)
++        if (viewport) {
++            passEncoder.setViewport(viewport.x, viewport.y, viewport.w, viewport.h, 0, 1)
+         }
+ 
+         // Create bind group for this pass
+@@ -2344,24 +2450,64 @@
       * @returns {GPUTexture} - Depth texture for mesh rendering
       */
      getDepthTexture(width, height) {
@@ -1889,16 +1996,6 @@
 -            if (this.depthTexture) {
 -                this.depthTexture.destroy()
 -            }
--
--            this.depthTexture = this.device.createTexture({
--                size: { width, height, depthOrArrayLayers: 1 },
--                format: 'depth24plus',
--                usage: GPUTextureUsage.RENDER_ATTACHMENT
--            })
--            this.depthTextureSize = { width, height }
--        }
--
--        return this.depthTexture
 +        if (!this.depthTextures) this.depthTextures = new Map()
 +        const key = `${width}x${height}`
 +        let depthTexture = this.depthTextures.get(key)
@@ -1915,7 +2012,13 @@
 +            usage: GPUTextureUsage.RENDER_ATTACHMENT
 +        })
 +        this.depthTextures.set(key, depthTexture)
-+
+ 
+-            this.depthTexture = this.device.createTexture({
+-                size: { width, height, depthOrArrayLayers: 1 },
+-                format: 'depth24plus',
+-                usage: GPUTextureUsage.RENDER_ATTACHMENT
+-            })
+-            this.depthTextureSize = { width, height }
 +        // Bound the cache. Keyed by size and never evicted, a resize drag
 +        // allocated one depth24plus texture per distinct viewport size and kept
 +        // every one of them until destroy().
@@ -1924,10 +2027,11 @@
 +            const evicted = this.depthTextures.get(oldestKey)
 +            this.depthTextures.delete(oldestKey)
 +            this.retireDepthTexture(evicted)
-+        }
+         }
 +        return depthTexture
 +    }
-+
+ 
+-        return this.depthTexture
 +    /**
 +     * Destroy an evicted depth texture once the GPU has finished with it.
 +     *
@@ -1958,10 +2062,12 @@
 +            texture.destroy()
 +        })
      }
--
-+
+ 
      /**
-@@ -2454,1 +2599,10 @@
+@@ -2451,7 +2597,16 @@
+             const [srcFactor, dstFactor] = blend
+             const toFactor = (factor) => {
+                 // Convert uppercase WebGL-style constants to lowercase WebGPU-style
 -                if (typeof factor === 'string') return factor.toLowerCase().replace(/_/g, '-')
 +                if (typeof factor === 'string') {
 +                    const normalized = factor.toLowerCase().replace(/_/g, '-')
@@ -1973,10 +2079,45 @@
 +                        default: return normalized
 +                    }
 +                }
-@@ -2544,1 +2698,1 @@
+                 return null
+             }
+ 
+@@ -2468,18 +2623,20 @@
+     }
+ 
+     resolveViewport(pass, tex) {
+-        if (tex?.width && tex?.height) {
+-            return { x: 0, y: 0, w: tex.width, h: tex.height }
+-        }
+-
+         // Authored viewport resolution: the pipeline-resolved
+         // numbers take precedence over a raw spec; a manually supplied
+-        // numeric viewport keeps its legacy direct read.
++        // numeric viewport keeps its legacy direct read. Applies to both
++        // texture targets and screen (authored y=0 addresses the bottom row
++        // of the presented image).
+         const viewport = pass.viewportResolved || pass.viewport
+         if (viewport) {
+             return { x: viewport.x, y: viewport.y, w: viewport.w, h: viewport.h }
+         }
+ 
++        if (tex?.width && tex?.height) {
++            return { x: 0, y: 0, w: tex.width, h: tex.height }
++        }
++
+         if (this.context?.canvas) {
+             return { x: 0, y: 0, w: this.context.canvas.width, h: this.context.canvas.height }
+         }
+@@ -2541,7 +2698,7 @@
+         }
+ 
+         // Auto-detect from mesh texture dimensions
 -        if (count === 'auto' || count === 'input' || count <= 0) {
 +        if (count === 'auto' || count === 'screen' || count === 'input' || count <= 0) {
-@@ -3330,6 +3484,21 @@
+             let refTex = null
+ 
+             if (pass.inputs) {
+@@ -3330,6 +3487,21 @@
       * Legacy bind group creation for shaders that don't have parsed bindings.
       */
      createLegacyBindGroup(pass, program, state) {
@@ -1997,13 +2138,11 @@
 +
          const entries = []
          let binding = 0
--
-+
-@@ -3835,6 +4004,15 @@
+ 
+@@ -3835,6 +4007,15 @@
          }
      }
--
-+
+ 
 +    /**
 +     * Resolve once the queue has retired all submitted work.
 +     * @returns {Promise<void>}
@@ -2015,13 +2154,11 @@
 +
      present(textureId) {
          if (!this.context) return
--
-+
-@@ -3877,13 +4055,23 @@
+ 
+@@ -3877,13 +4058,23 @@
              this.textures.clear()
          }
--
-+
+ 
 -        // The depth texture is owned by the backend but lives outside
 +        // Depth textures are owned by the backend but live outside
          // this.textures, so free it explicitly regardless of skipTextures —
@@ -2045,10 +2182,9 @@
 +            for (const retired of this._retiredDepthTextures) retired.destroy()
 +            this._retiredDepthTextures.length = 0
          }
--
-+
+ 
          this.programs.clear()
-@@ -4236,6 +4424,17 @@
+@@ -4236,6 +4427,17 @@
      /**
       * Read pixels from a texture for testing purposes.
       * Note: This is async due to WebGPU's buffer mapping requirements.
@@ -2066,7 +2202,7 @@
       * @param {string} textureId - The texture ID to read from
       * @returns {Promise<{width: number, height: number, data: Uint8Array}>}
       */
-@@ -4253,6 +4452,10 @@
+@@ -4253,6 +4455,10 @@
              bytesPerPixel = 8 // 2 bytes per channel * 4 channels
          } else if (gpuFormat === 'rgba32float') {
              bytesPerPixel = 16 // 4 bytes per channel * 4 channels
@@ -2075,10 +2211,9 @@
 +        } else if (gpuFormat === 'r16float') {
 +            bytesPerPixel = 2 // 2 bytes per channel * 1 channel
          }
--
-+
+ 
          const bytesPerRow = Math.ceil(width * bytesPerPixel / 256) * 256 // Align to 256 bytes
-@@ -4310,6 +4513,27 @@
+@@ -4310,6 +4516,27 @@
                      }
                  }
              }
