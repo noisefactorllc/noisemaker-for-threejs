@@ -1,6 +1,6 @@
 {
-  "version": "1.5.31",
-  "source": "3d79815078ffa15d72d775cf403617df68c83cac",
+  "version": "1.5.33",
+  "source": "015fd5e2e1c1d19de8a531f073ef4d8483929848",
   "baseline": "478f94eae7ebe34116dfc661ac52b373b884008b",
   "overrides": {
     "shaders/src/lang/parser.js": {
@@ -25,15 +25,15 @@
     },
     "shaders/src/runtime/pipeline.js": {
       "inputSha256": "5bbf1a206356a9aab01fe53791d7c0b09dc7c0679f41d0db4a02934cf580fdd7",
-      "outputSha256": "c73b30ec0043f8c83668814c889653a20164fc1c835edde5b321ddb4299e1ce6"
+      "outputSha256": "3a63c1fde5f4424a1842af7517c8bc80a3219523a36c2a42ad23322eea386b86"
     },
     "shaders/src/renderer/canvas.js": {
       "inputSha256": "88562e975e699bfc27d42349a5b1febb2bddcb498b64c6c477f3c4b827d1510d",
-      "outputSha256": "c1940541cb0bdf1c6e689e6aac8247fbe6ee848729f55b9f9efc5f18f8a2b9e2"
+      "outputSha256": "c07a658df6d16ffcc4f567f3c7965f4b86ebe398963151ba0a767b608ee8050b"
     },
     "shaders/src/runtime/backends/webgl2.js": {
       "inputSha256": "5fc082e03c6b8435a3dc99f8ea72c1793991c6db893a5929aa1a231538df243a",
-      "outputSha256": "f458559bb2644ce1d1da04b0be8a9827a7b94c3d665d49e5f304b515340220da"
+      "outputSha256": "540e08e9a97f0e2481340a900a1e9ded5fc302c6849f8c1e0c0bde8d7310f42c"
     },
     "shaders/src/runtime/backends/webgpu.js": {
       "inputSha256": "4eba9ecca020406997520eb87d93154a787decfb5108dd210cf5fed508dcd159",

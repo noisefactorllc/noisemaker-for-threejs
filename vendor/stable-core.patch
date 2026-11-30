@@ -1216,7 +1216,50 @@
          this.surfaces = new Map()        // Global surfaces (o0-o7)
          this._mipTargets = []            // Texture ids whose mip chains regenerate each frame
          this.globalUniforms = {}
-@@ -1678,12 +1697,15 @@
+@@ -721,8 +740,17 @@
+         if (!graph || !graph.passes) return
+ 
+         this.isCompiling = true
+-        const programs = this.backend?.programs
++        const backend = this.backend
++        const programs = backend?.programs
+         const accepted = programs instanceof Map ? new Map(programs) : null
++        // Hold the accepted programs while candidate programs compile: a later
++        // pass can still fail, and restorePrograms() below must hand back live
++        // programs, not handles compileProgram() already released. The backend
++        // skips its own overwrite release while the set is armed.
++        const ownsRetention = Boolean(accepted && backend && !backend._retainedPrograms)
++        if (ownsRetention) {
++            backend._retainedPrograms = new Set(accepted.values())
++        }
+ 
+         try {
+             const compiled = new Set()
+@@ -740,13 +768,22 @@
+                     }
+                 }
+ 
+-                await this.backend.compileProgram(pass.program, spec)
++                await backend.compileProgram(pass.program, spec)
+                 compiled.add(pass.program)
+             }
++
++            if (ownsRetention) {
++                for (const [id, program] of accepted) {
++                    if (programs.get(id) !== program) backend.releaseProgram?.(program)
++                }
++            }
+         } catch (error) {
+             if (accepted) this.restorePrograms(accepted)
+             throw error
+         } finally {
++            if (ownsRetention && backend._retainedPrograms) {
++                backend._retainedPrograms = null
++            }
+             this.isCompiling = false
+         }
+     }
+@@ -1678,12 +1715,15 @@
                  const storageId = this._textureAliases.get(texId)
                  if (storageId && storageId !== texId) continue
  
@@ -1234,7 +1277,7 @@
                      // For 3D textures, also check depth
                      if (!spec.is3D || existingTex.depth === this.resolveDimension(spec.depth, width, uniforms)) {
                          continue  // No change needed
-@@ -1715,6 +1737,21 @@
+@@ -1715,6 +1755,21 @@
      }
  
      /**
@@ -1256,7 +1299,7 @@
       * Build the pooling plan consumed from the analyzer's physical allocation
       * map (graph.allocations, produced by allocateResources()). Returns a Map
       * of virtualId -> storageId for every poolable texture; members of a
-@@ -1949,7 +1986,8 @@
+@@ -1949,7 +2004,8 @@
  
      /**
       * Render the current graph once per cube face into 6 face pixel buffers.
@@ -1266,7 +1309,7 @@
       *
       * The returned array is reused and its entries overwritten on every call;
       * copy the faces (or their `data`) if you need to retain them across calls.
-@@ -1957,38 +1995,46 @@
+@@ -1957,38 +2013,46 @@
       * graph ends in (renderCubemap3d / renderCubemapSurface) — not a parameter here.
       * yieldBetweenFaces awaits an animation frame before each face render so a
       * host render loop keeps painting during large (e.g. 1024px) captures.
@@ -1337,7 +1380,7 @@
          return this._cubeFaces
      }
  
-@@ -2011,7 +2057,10 @@
+@@ -2011,7 +2075,10 @@
          }
  
          // Clamp volumeSize so the 3D volume atlas (volumeSize × volumeSize²)
@@ -1349,7 +1392,7 @@
          if (this.isVolumeSizeUniform(name) && typeof value === 'number') {
              value = this.clampVolumeSize(value)
          }
-@@ -2199,9 +2248,9 @@
+@@ -2199,9 +2266,9 @@
       * @param {number} screenSize - Screen dimension for relative specs
       * @param {object} [uniforms] - Current uniform values for param references
       */
@@ -1361,7 +1404,7 @@
          }
  
          // 'input' and 'resolution' are validator-accepted dimension keywords
-@@ -2214,7 +2263,7 @@
+@@ -2214,7 +2281,7 @@
  
          if (typeof spec === 'string' && spec.endsWith('%')) {
              const percent = parseFloat(spec)
@@ -1370,7 +1413,7 @@
          }
  
          if (typeof spec === 'object') {
-@@ -2260,7 +2309,7 @@
+@@ -2260,7 +2327,7 @@
                      }
                  }
  
@@ -1379,7 +1422,7 @@
              }
  
              // Handle screen-divide spec: { screenDivide: 'zoom' }
-@@ -2268,7 +2317,7 @@
+@@ -2268,7 +2335,7 @@
              if (spec.screenDivide !== undefined) {
                  let divisor = uniforms[spec.screenDivide] ?? spec.default ?? 1
                  if (!Number.isFinite(Number(divisor))) divisor = spec.default ?? 1
@@ -1388,7 +1431,7 @@
              }
  
              // Handle scale-based spec
-@@ -2282,7 +2331,7 @@
+@@ -2282,7 +2349,7 @@
                          computed = Math.min(spec.clamp.max, computed)
                      }
                  }
@@ -1397,7 +1440,7 @@
              }
          }
  
-@@ -2324,6 +2373,7 @@
+@@ -2324,6 +2391,7 @@
       */
      syncTime(time) {
          this.lastTime = time
@@ -1405,7 +1448,7 @@
      }
  
      /**
-@@ -2339,14 +2389,10 @@
+@@ -2339,14 +2407,10 @@
              return
          }
  
@@ -1424,7 +1467,7 @@
  
          // Update global uniforms
          this.updateGlobalUniforms(time, deltaTime)
-@@ -2731,8 +2777,8 @@
+@@ -2731,8 +2795,8 @@
  
          const box = cacheHolder._viewportBox
          const uniforms = pass.uniforms || {}
@@ -1437,7 +1480,60 @@
          box.w = widthSpec !== undefined ? this.resolveDimension(widthSpec, this.width, uniforms) : this.width
 --- a/shaders/src/renderer/canvas.js
 +++ b/shaders/src/renderer/canvas.js
-@@ -1812,6 +1812,11 @@
+@@ -1353,14 +1353,46 @@
+                 // accepted graph, its programs and its surfaces in place, so
+                 // the next frames render the accepted program.
+                 const newGraph = compileGraphFor(compilationPipeline, dsl, { shaderOverrides })
+-                if (newGraph) {
+-                    await compilationPipeline.compilePrograms(newGraph)
+-                    if (!this._isLifecycleCurrent(lifecycleGeneration) ||
+-                        this._pipeline !== compilationPipeline) {
+-                        return null
++                // The accepted graph's programs, which a refused swap gives
++                // back: the candidate's programs can share their ids.
++                const backend = compilationPipeline.backend
++                const backendPrograms = backend?.programs
++                const acceptedPrograms = backendPrograms instanceof Map ? new Map(backendPrograms) : null
++                const retainedPrograms = acceptedPrograms && backend ? new Set(acceptedPrograms.values()) : null
++                const releaseReplacedAccepted = () => {
++                    if (!acceptedPrograms || !backendPrograms) return
++                    for (const [id, program] of acceptedPrograms) {
++                        if (backendPrograms.get(id) !== program) {
++                            backend.releaseProgram?.(program)
++                        }
++                    }
++                }
++                if (retainedPrograms) backend._retainedPrograms = retainedPrograms
++                let swapped = false
++                try {
++                    if (newGraph) {
++                        await compilationPipeline.compilePrograms(newGraph)
++                        if (!this._isLifecycleCurrent(lifecycleGeneration) ||
++                            this._pipeline !== compilationPipeline) {
++                            releaseReplacedAccepted()
++                            return null
++                        }
++                    }
++                    swapped = Boolean(newGraph) && swapGraph(compilationPipeline, newGraph)
++                    if (!swapped && newGraph) {
++                        // The swap refused the candidate: the accepted graph
++                        // keeps running with its own programs back until the
++                        // replacement pipeline below takes over.
++                        if (acceptedPrograms) compilationPipeline.restorePrograms(acceptedPrograms)
++                    } else if (newGraph) {
++                        releaseReplacedAccepted()
++                    }
++                } finally {
++                    if (retainedPrograms && backend._retainedPrograms === retainedPrograms) {
++                        backend._retainedPrograms = null
+                     }
+                 }
+-                if (!newGraph || !swapGraph(compilationPipeline, newGraph)) {
++                if (!newGraph || !swapped) {
+                     // Recompile failed, need to create a new pipeline from scratch
+                     compilationPipeline.isCompiling = false
+                     const previousPipeline = compilationPipeline
+@@ -1812,6 +1844,11 @@
              }
          }
          if (definition.paramAliases !== undefined) fail('paramAliases is no longer supported')
@@ -1447,14 +1543,12 @@
 +            if (definition[field] !== undefined && !hasSource(definition[field])) fail(`${field} must be a nonempty texture name`)
 +        }
          if (getEffect(`user.${func}`) || getEffect(`user/${func}`)) fail(`user.${func} is already registered`)
--
-+
+ 
          const instance = new Effect({ ...definition, func, namespace: 'user' })
-@@ -2260,14 +2265,11 @@
+@@ -2260,14 +2297,11 @@
      // Mesh Loading (for meshLoader effect OBJ import)
      // =========================================================================
--
-+
+ 
 -    /** @private Pack mesh data, cache it, and upload to backend */
 -    _packCacheAndUploadMesh(meshId, meshData, packMeshDataForTextures) {
 +    /** @private Pack geometry, cache it, and upload to backend */
@@ -1469,35 +1563,30 @@
          this._meshCache.set(meshId, {
              positionData: packed.positionData,
              normalData: packed.normalData,
-@@ -2296,11 +2298,11 @@
--
-+
+@@ -2296,11 +2330,11 @@
+ 
          try {
              // Dynamic import to avoid loading parser until needed
 -            const { loadOBJ, packMeshDataForTextures } = await import('../runtime/obj-parser.js')
--
--            const meshData = await loadOBJ(url)
--
--            const result = this._packCacheAndUploadMesh(meshId, meshData, packMeshDataForTextures)
 +            const { loadOBJ } = await import('../runtime/obj-parser.js')
-+
+ 
+-            const meshData = await loadOBJ(url)
 +            const geometry = await loadOBJ(url)
-+
+ 
+-            const result = this._packCacheAndUploadMesh(meshId, meshData, packMeshDataForTextures)
 +            const result = this._packCacheAndUploadMesh(meshId, geometry)
              return { success: true, vertexCount: result.vertexCount }
          } catch (err) {
              console.error('[Canvas] Failed to load OBJ:', err)
-@@ -2321,10 +2323,10 @@
+@@ -2321,10 +2355,10 @@
          }
--
-+
+ 
          try {
 -            const { parseOBJ, packMeshDataForTextures } = await import('../runtime/obj-parser.js')
--
++            const { parseOBJ } = await import('../runtime/obj-parser.js')
+ 
 -            const meshData = parseOBJ(objText)
 -            const result = this._packCacheAndUploadMesh(meshId, meshData, packMeshDataForTextures)
-+            const { parseOBJ } = await import('../runtime/obj-parser.js')
-+
 +            const geometry = parseOBJ(objText)
 +            const result = this._packCacheAndUploadMesh(meshId, geometry)
              return { success: true, vertexCount: result.vertexCount }
@@ -1505,7 +1594,108 @@
              console.error('[Canvas] Failed to parse OBJ:', err)
 --- a/shaders/src/runtime/backends/webgl2.js
 +++ b/shaders/src/runtime/backends/webgl2.js
-@@ -446,12 +446,18 @@
+@@ -52,7 +52,12 @@
+         this.fbos = new Map() // texture_id -> framebuffer
+         this.depthBuffers = new Map() // fbo -> depth renderbuffer (for mesh rendering)
+         this.fullscreenVAO = null
++        this.fullscreenVBO = null
++        this.defaultTexture = null
+         this.presentProgram = null
++        // Programs an in-flight compile/swap still owes its caller: released
++        // by the owner of the window, never by compileProgram()'s overwrite.
++        this._retainedPrograms = null
+         this.maxTextureUnits = 16
+         // Frames remaining with per-pass GL error checking armed (see
+         // GL_ERROR_CHECK_FRAMES). Re-armed by compileProgram() and
+@@ -263,31 +268,53 @@
+             fragColor = texture(u_texture, v_texCoord);
+         }`
+ 
+-        const vertShader = this.compileShader(gl.VERTEX_SHADER, vs)
+-        const fragShader = this.compileShader(gl.FRAGMENT_SHADER, fs)
++        let vertShader = null
++        let fragShader = null
++        let program = null
++
++        try {
++            vertShader = this.compileShader(gl.VERTEX_SHADER, vs)
++            fragShader = this.compileShader(gl.FRAGMENT_SHADER, fs)
++
++            program = gl.createProgram()
++            gl.attachShader(program, vertShader)
++            gl.attachShader(program, fragShader)
+ 
+-        const program = gl.createProgram()
+-        gl.attachShader(program, vertShader)
+-        gl.attachShader(program, fragShader)
+-
+-        // Ensure a_position is at location 0 to match VAO
+-        gl.bindAttribLocation(program, 0, 'a_position')
++            // Ensure a_position is at location 0 to match VAO
++            gl.bindAttribLocation(program, 0, 'a_position')
+ 
+-        gl.linkProgram(program)
++            gl.linkProgram(program)
+ 
+-        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+-            console.error('Failed to link present program')
+-            return null
+-        }
+-
+-        gl.deleteShader(vertShader)
+-        gl.deleteShader(fragShader)
+-
+-        return {
+-            handle: program,
+-            uniforms: {
+-                texture: gl.getUniformLocation(program, 'u_texture')
+-            }
++            if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
++                console.error('Failed to link present program')
++                gl.deleteProgram(program)
++                program = null
++                gl.deleteShader(vertShader)
++                vertShader = null
++                gl.deleteShader(fragShader)
++                fragShader = null
++                return null
++            }
++
++            gl.deleteShader(vertShader)
++            vertShader = null
++            gl.deleteShader(fragShader)
++            fragShader = null
++
++            const linked = program
++            program = null
++
++            return {
++                handle: linked,
++                uniforms: {
++                    texture: gl.getUniformLocation(linked, 'u_texture')
++                }
++            }
++        } catch (error) {
++            if (fragShader) gl.deleteShader(fragShader)
++            if (vertShader) gl.deleteShader(vertShader)
++            if (program) gl.deleteProgram(program)
++            throw error
+         }
+     }
+ 
+@@ -309,6 +336,11 @@
+         gl.bindVertexArray(null)
+         gl.bindBuffer(gl.ARRAY_BUFFER, null)
+ 
++        if (this.fullscreenVBO) {
++            gl.deleteBuffer(this.fullscreenVBO)
++        }
++        this.fullscreenVBO = buffer
++
+         return vao
+     }
+ 
+@@ -446,12 +478,18 @@
              if (existing.width !== width || existing.height !== height) {
                  gl.bindRenderbuffer(gl.RENDERBUFFER, existing.buffer)
                  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height)
@@ -1524,7 +1714,7 @@
          // Create new depth renderbuffer
          const depthBuffer = gl.createRenderbuffer()
          gl.bindRenderbuffer(gl.RENDERBUFFER, depthBuffer)
-@@ -467,7 +473,7 @@
+@@ -467,7 +505,7 @@
              console.warn(`[ensureDepthBuffer] FBO incomplete after adding depth: ${status}`)
          }
  
@@ -1533,7 +1723,7 @@
          gl.bindRenderbuffer(gl.RENDERBUFFER, null)
  
          this.depthBuffers.set(fbo, { buffer: depthBuffer, width, height })
-@@ -778,10 +784,17 @@
+@@ -778,10 +816,17 @@
      }
  
      /**
@@ -1555,7 +1745,7 @@
       * @param {string} textureId
       * @returns {{width:number, height:number, data:Uint8Array}}
       */
-@@ -798,7 +811,23 @@
+@@ -798,7 +843,23 @@
          const out = new Uint8Array(width * height * 4)
          if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
              const isFloat = glFormat && (glFormat.type === gl.HALF_FLOAT || glFormat.type === gl.FLOAT)
@@ -1580,7 +1770,7 @@
                  const buf = new Float32Array(width * height * 4)
                  gl.readPixels(0, 0, width, height, gl.RGBA, gl.FLOAT, buf)
                  for (let i = 0; i < out.length; i++) {
-@@ -831,6 +860,7 @@
+@@ -831,6 +892,7 @@
          // Delete single-texture FBO for this texture
          const fbo = this.fbos.get(id)
          if (fbo) {
@@ -1588,7 +1778,7 @@
              gl.deleteFramebuffer(fbo)
              this.fbos.delete(id)
          }
-@@ -844,12 +874,32 @@
+@@ -844,12 +906,32 @@
              }
          }
          for (const mrtId of mrtToDelete) {
@@ -1622,7 +1812,253 @@
       * Clear a texture to transparent black.
       * Used to clear surfaces when chains are deleted.
       * @param {string} id - Texture ID
-@@ -1335,24 +1385,24 @@
+@@ -976,7 +1058,20 @@
+      * @param {object} program - An entry of this.programs
+      */
+     releaseProgram(program) {
+-        if (program?.handle) this.gl.deleteProgram(program.handle)
++        const gl = this.gl
++        if (!gl || !program) return
++        if (Array.isArray(program.uniformBlocks)) {
++            for (const block of program.uniformBlocks) {
++                if (block?.buffer) {
++                    gl.deleteBuffer(block.buffer)
++                    block.buffer = null
++                }
++            }
++        }
++        if (program.handle) {
++            gl.deleteProgram(program.handle)
++            program.handle = null
++        }
+     }
+ 
+     async compileProgram(id, spec) {
+@@ -1002,63 +1097,89 @@
+             ? this.injectDefines(spec.vertex, spec.defines)
+             : spec.vertex || DEFAULT_VERTEX_SHADER
+         const usingDefaultVertex = !spec.vertex
+-        const vertShader = this.compileShader(gl.VERTEX_SHADER, vsSource)
+ 
+-        // Compile fragment shader
+-        const fragShader = this.compileShader(gl.FRAGMENT_SHADER, source)
++        let vertShader = null
++        let fragShader = null
++        let program = null
++        let uniformBlocks = null
+ 
+-        // Link program
+-        const program = gl.createProgram()
+-        gl.attachShader(program, vertShader)
+-        gl.attachShader(program, fragShader)
++        try {
++            vertShader = this.compileShader(gl.VERTEX_SHADER, vsSource)
+ 
+-        if (usingDefaultVertex) {
+-            gl.bindAttribLocation(program, 0, 'a_position')
+-        }
++            // Compile fragment shader
++            fragShader = this.compileShader(gl.FRAGMENT_SHADER, source)
+ 
+-        gl.linkProgram(program)
++            // Link program
++            program = gl.createProgram()
++            gl.attachShader(program, vertShader)
++            gl.attachShader(program, fragShader)
+ 
+-        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+-            const log = gl.getProgramInfoLog(program)
+-            throw new ShaderDiagnostic({
+-                code: 'ERR_SHADER_LINK',
+-                backend: 'webgl2',
+-                stage: 'link',
+-                program: id,
+-                detail: log,
+-                messages: parseGLSLInfoLog(log)
+-            })
+-        }
++            if (usingDefaultVertex) {
++                gl.bindAttribLocation(program, 0, 'a_position')
++            }
+ 
+-        // Clean up shaders
+-        gl.deleteShader(vertShader)
+-        gl.deleteShader(fragShader)
+-
+-        // Extract uniforms and attribute locations
+-        const uniforms = this.extractUniforms(program)
+-        const uniformBlocks = this.extractUniformBlocks(program, spec)
+-        const attributes = {
+-            a_position: gl.getAttribLocation(program, 'a_position'),
+-            aPosition: gl.getAttribLocation(program, 'aPosition')
+-        }
+-
+-        const compiledProgram = {
+-            handle: program,
+-            uniforms,
+-            uniformBlocks,
+-            attributes
+-        }
+-
+-        this.programs.set(id, compiledProgram)
+-
+-        // Freshly compiled programs get their first frames error-checked;
+-        // steady-state frames skip the per-pass gl.getError() sync entirely.
+-        // The per-frame flag is latched too so draws before the next
+-        // beginFrame() (e.g. an immediate post-compile render) are covered.
+-        this.glErrorCheckFrames = GL_ERROR_CHECK_FRAMES
+-        this._glCheckThisFrame = true
++            gl.linkProgram(program)
++
++            if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
++                const log = gl.getProgramInfoLog(program)
++                throw new ShaderDiagnostic({
++                    code: 'ERR_SHADER_LINK',
++                    backend: 'webgl2',
++                    stage: 'link',
++                    program: id,
++                    detail: log,
++                    messages: parseGLSLInfoLog(log)
++                })
++            }
+ 
+-        return compiledProgram
++            // Clean up shaders
++            gl.deleteShader(vertShader)
++            vertShader = null
++            gl.deleteShader(fragShader)
++            fragShader = null
++
++            // Extract uniforms and attribute locations
++            const uniforms = this.extractUniforms(program)
++            uniformBlocks = this.extractUniformBlocks(program, spec)
++            const attributes = {
++                a_position: gl.getAttribLocation(program, 'a_position'),
++                aPosition: gl.getAttribLocation(program, 'aPosition')
++            }
++
++            const compiledProgram = {
++                handle: program,
++                uniforms,
++                uniformBlocks,
++                attributes
++            }
++            program = null
++            uniformBlocks = null
++
++            const previous = this.programs.get(id)
++            this.programs.set(id, compiledProgram)
++            if (previous && previous !== compiledProgram && !this._retainedPrograms?.has(previous)) {
++                this.releaseProgram(previous)
++            }
++
++            // Freshly compiled programs get their first frames error-checked;
++            // steady-state frames skip the per-pass gl.getError() sync entirely.
++            // The per-frame flag is latched too so draws before the next
++            // beginFrame() (e.g. an immediate post-compile render) are covered.
++            this.glErrorCheckFrames = GL_ERROR_CHECK_FRAMES
++            this._glCheckThisFrame = true
++
++            return compiledProgram
++        } catch (error) {
++            if (fragShader) gl.deleteShader(fragShader)
++            if (vertShader) gl.deleteShader(vertShader)
++            if (Array.isArray(uniformBlocks)) {
++                for (const block of uniformBlocks) {
++                    if (block?.buffer) gl.deleteBuffer(block.buffer)
++                }
++            }
++            if (program) gl.deleteProgram(program)
++            throw error
++        }
+     }
+ 
+     compileShader(type, source) {
+@@ -1161,39 +1282,52 @@
+         if (!count || !spec.uniformLayout) return blocks
+ 
+         const maxBlockSize = gl.getParameter(gl.MAX_UNIFORM_BLOCK_SIZE)
+-        for (let i = 0; i < count; i++) {
+-            const name = gl.getActiveUniformBlockName(program, i)
+-            if (!name) continue
+-
+-            const declaredSize = gl.getActiveUniformBlockParameter(program, i, gl.UNIFORM_BLOCK_DATA_SIZE)
+-            const layoutSize = this.getPackedUniformLayoutSize(spec.uniformLayout)
+-            const size = Math.max(declaredSize, layoutSize)
+-            if (size > maxBlockSize) {
+-                throw new ShaderDiagnostic({
+-                    code: DIAGNOSTIC_CODES.UNIFORM_BLOCK,
+-                    backend: 'webgl2',
+-                    stage: 'uniform-block',
+-                    detail: `Uniform block ${name} requires ${size} bytes; device limit is ${maxBlockSize}`,
+-                    messages: parseGLSLInfoLog(`Uniform block ${name} requires ${size} bytes; device limit is ${maxBlockSize}`),
+-                    program
++        try {
++            for (let i = 0; i < count; i++) {
++                const name = gl.getActiveUniformBlockName(program, i)
++                if (!name) continue
++
++                const declaredSize = gl.getActiveUniformBlockParameter(program, i, gl.UNIFORM_BLOCK_DATA_SIZE)
++                const layoutSize = this.getPackedUniformLayoutSize(spec.uniformLayout)
++                const size = Math.max(declaredSize, layoutSize)
++                if (size > maxBlockSize) {
++                    throw new ShaderDiagnostic({
++                        code: DIAGNOSTIC_CODES.UNIFORM_BLOCK,
++                        backend: 'webgl2',
++                        stage: 'uniform-block',
++                        detail: `Uniform block ${name} requires ${size} bytes; device limit is ${maxBlockSize}`,
++                        messages: parseGLSLInfoLog(`Uniform block ${name} requires ${size} bytes; device limit is ${maxBlockSize}`),
++                        program
++                    })
++                }
++
++                const bindingPoint = blocks.length
++                const buffer = gl.createBuffer()
++                try {
++                    gl.bindBuffer(gl.UNIFORM_BUFFER, buffer)
++                    gl.bufferData(gl.UNIFORM_BUFFER, size, gl.DYNAMIC_DRAW)
++                    gl.bindBuffer(gl.UNIFORM_BUFFER, null)
++                    gl.uniformBlockBinding(program, i, bindingPoint)
++                } catch (error) {
++                    gl.bindBuffer(gl.UNIFORM_BUFFER, null)
++                    gl.deleteBuffer(buffer)
++                    throw error
++                }
++
++                blocks.push({
++                    name,
++                    index: i,
++                    bindingPoint,
++                    buffer,
++                    size,
++                    layout: spec.uniformLayout
+                 })
+             }
+-
+-            const bindingPoint = blocks.length
+-            const buffer = gl.createBuffer()
+-            gl.bindBuffer(gl.UNIFORM_BUFFER, buffer)
+-            gl.bufferData(gl.UNIFORM_BUFFER, size, gl.DYNAMIC_DRAW)
+-            gl.bindBuffer(gl.UNIFORM_BUFFER, null)
+-            gl.uniformBlockBinding(program, i, bindingPoint)
+-
+-            blocks.push({
+-                name,
+-                index: i,
+-                bindingPoint,
+-                buffer,
+-                size,
+-                layout: spec.uniformLayout
+-            })
++        } catch (error) {
++            for (const block of blocks) {
++                if (block?.buffer) gl.deleteBuffer(block.buffer)
++            }
++            throw error
+         }
+ 
+         return blocks
+@@ -1335,24 +1469,24 @@
              gl.drawBuffers(drawBuffers)
          }
  
@@ -1661,7 +2097,7 @@
  
          // Bind input textures
          this.bindTextures(effectivePass, program, state)
-@@ -1490,7 +1540,8 @@
+@@ -1490,7 +1624,8 @@
                  if (typeof uniformValue === 'number' && uniformValue > 0) {
                      count = uniformValue
                  }
@@ -1671,7 +2107,7 @@
                  // Derive vertex count from mesh position texture
                  let refTex = null
                  if (effectivePass.inputs) {
-@@ -1586,7 +1637,7 @@
+@@ -1586,7 +1721,7 @@
          }
  
          // If outputs exist but use compute conventions (outputBuffer -> fragColor)
@@ -1680,7 +2116,7 @@
              renderPass.outputs = {}
              for (const [key, texId] of Object.entries(pass.outputs)) {
                  // Normalize output names
-@@ -1653,11 +1704,15 @@
+@@ -1653,11 +1788,15 @@
                  texture = this.defaultTexture
              }
  
@@ -1698,7 +2134,7 @@
  
              // Bind sampler uniform
              const uniform = program.uniforms[samplerName]
-@@ -1901,6 +1956,34 @@
+@@ -1901,6 +2040,34 @@
          }
      }
  
@@ -1733,7 +2169,53 @@
      present(textureId) {
          const gl = this.gl
          const tex = this.textures.get(textureId)
-@@ -2109,7 +2192,7 @@
+@@ -1954,13 +2121,17 @@
+             this.textures.clear()
+         }
+ 
+-        // Delete compiled programs
++        // Delete compiled programs and their uniform block buffers
+         for (const program of this.programs.values()) {
+-            if (program?.handle) {
+-                gl.deleteProgram(program.handle)
+-            }
++            this.releaseProgram(program)
+         }
+         this.programs.clear()
++        if (this._retainedPrograms) {
++            for (const program of this._retainedPrograms) {
++                this.releaseProgram(program)
++            }
++            this._retainedPrograms = null
++        }
+ 
+         if (this.presentProgram?.handle) {
+             gl.deleteProgram(this.presentProgram.handle)
+@@ -1972,11 +2143,23 @@
+             this.fullscreenVAO = null
+         }
+ 
++        if (this.fullscreenVBO) {
++            gl.deleteBuffer(this.fullscreenVBO)
++            this.fullscreenVBO = null
++        }
++
+         if (this.emptyVAO) {
+             gl.deleteVertexArray(this.emptyVAO)
+             this.emptyVAO = null
+         }
+ 
++        // Default fallback texture lives outside this.textures, so free it
++        // explicitly regardless of skipTextures.
++        if (this.defaultTexture) {
++            gl.deleteTexture(this.defaultTexture)
++            this.defaultTexture = null
++        }
++
+         // Depth renderbuffers live outside this.textures, so free them
+         // explicitly — destroyTexture only releases per-texture FBOs.
+         for (const entry of this.depthBuffers.values()) {
+@@ -2109,7 +2292,7 @@
              'one-minus-dst-alpha': gl.ONE_MINUS_DST_ALPHA
          }
  

@@ -126,6 +126,9 @@ export class ThreeBackend extends Backend {
     this.scene.add(this.mesh)
     this.presentMaterial = null
     this.presentedTextureId = null
+    // Programs an in-flight compile/swap still owes its caller: released
+    // by the owner of the window, never by compileProgram()'s overwrite.
+    this._retainedPrograms = null
     // Reusable std140 packing buffer (grown on demand) — mirrors reference.
     this._packedUniformBuffer = new ArrayBuffer(512)
     this._packedUniformView = new DataView(this._packedUniformBuffer)
@@ -360,7 +363,15 @@ export class ThreeBackend extends Backend {
       depthWrite: false,
       blending: THREE.NoBlending,
     })
-    this.programs.set(id, { material, spec, uniformSizes: parseUniformSizes(source) })
+    const previous = this.programs.get(id)
+    const entry = { material, spec, uniformSizes: parseUniformSizes(source) }
+    this.programs.set(id, entry)
+    // Mirror the reference webgl2 overwrite release: a replaced program is
+    // released here unless a compile/swap window still owes it (upstream
+    // 015fd5e2). The retained set is owned by the caller that armed it.
+    if (previous && previous !== entry && !this._retainedPrograms?.has(previous)) {
+      this.releaseProgram(previous)
+    }
     return { material }
   }
 
@@ -368,11 +379,24 @@ export class ThreeBackend extends Backend {
    * Delete a compiled program that no graph renders with (upstream
    * WebGL2Backend.releaseProgram). The engine's Pipeline.compilePrograms calls
    * this for programs compiled since a rejected compile began, so a failed
-   * candidate never leaves its GPU programs behind.
+   * candidate never leaves its GPU programs behind. Mirrors upstream 015fd5e2:
+   * the program's uniform block buffers die with it, and the release is
+   * idempotent.
    * @param {object} program - An entry of this.programs
    */
   releaseProgram(program) {
-    program?.material?.dispose()
+    if (!program) return
+    if (Array.isArray(program.uniformBlocks)) {
+      const gl = this.gl
+      for (const block of program.uniformBlocks) {
+        if (block?.buffer) {
+          gl.deleteBuffer(block.buffer)
+          block.buffer = null
+        }
+      }
+    }
+    program.material?.dispose()
+    program.material = null
   }
 
   // --- surface name resolution (mirrors webgl2.parseGlobalName) ---
@@ -444,18 +468,33 @@ export class ThreeBackend extends Backend {
     const count = gl.getProgramParameter(glProgram, gl.ACTIVE_UNIFORM_BLOCKS)
     if (!count || !spec.uniformLayout) return blocks
     const layoutSize = getPackedUniformLayoutSize(spec.uniformLayout)
-    for (let i = 0; i < count; i++) {
-      const name = gl.getActiveUniformBlockName(glProgram, i)
-      if (!name) continue
-      const declaredSize = gl.getActiveUniformBlockParameter(glProgram, i, gl.UNIFORM_BLOCK_DATA_SIZE)
-      const size = Math.max(declaredSize, layoutSize)
-      const bindingPoint = blocks.length // per-program; rebound before each draw
-      const buffer = gl.createBuffer()
-      gl.bindBuffer(gl.UNIFORM_BUFFER, buffer)
-      gl.bufferData(gl.UNIFORM_BUFFER, size, gl.DYNAMIC_DRAW)
-      gl.bindBuffer(gl.UNIFORM_BUFFER, null)
-      gl.uniformBlockBinding(glProgram, i, bindingPoint)
-      blocks.push({ name, index: i, bindingPoint, buffer, size, layout: spec.uniformLayout })
+    // Mirror the reference webgl2 failure cleanup (upstream 015fd5e2): buffers
+    // already allocated die when a later block fails.
+    try {
+      for (let i = 0; i < count; i++) {
+        const name = gl.getActiveUniformBlockName(glProgram, i)
+        if (!name) continue
+        const declaredSize = gl.getActiveUniformBlockParameter(glProgram, i, gl.UNIFORM_BLOCK_DATA_SIZE)
+        const size = Math.max(declaredSize, layoutSize)
+        const bindingPoint = blocks.length // per-program; rebound before each draw
+        const buffer = gl.createBuffer()
+        try {
+          gl.bindBuffer(gl.UNIFORM_BUFFER, buffer)
+          gl.bufferData(gl.UNIFORM_BUFFER, size, gl.DYNAMIC_DRAW)
+          gl.bindBuffer(gl.UNIFORM_BUFFER, null)
+          gl.uniformBlockBinding(glProgram, i, bindingPoint)
+        } catch (error) {
+          gl.bindBuffer(gl.UNIFORM_BUFFER, null)
+          gl.deleteBuffer(buffer)
+          throw error
+        }
+        blocks.push({ name, index: i, bindingPoint, buffer, size, layout: spec.uniformLayout })
+      }
+    } catch (error) {
+      for (const block of blocks) {
+        if (block?.buffer) gl.deleteBuffer(block.buffer)
+      }
+      throw error
     }
     return blocks
   }
@@ -1131,8 +1170,15 @@ export class ThreeBackend extends Backend {
 
   destroy() {
     for (const id of Array.from(this.textures.keys())) this.destroyTexture(id)
-    for (const { material } of this.programs.values()) material?.dispose?.()
+    // Route program teardown through releaseProgram (upstream 015fd5e2), so
+    // each program's uniform block buffers die with its material, and release
+    // programs an in-flight compile/swap window still owes.
+    for (const program of this.programs.values()) this.releaseProgram(program)
     this.programs.clear()
+    if (this._retainedPrograms) {
+      for (const program of this._retainedPrograms) this.releaseProgram(program)
+      this._retainedPrograms = null
+    }
     // Release what the per-frame paths accumulate; without this, disposing a pipeline
     // (NoisemakerCanvas/Texture/Pass) leaks hosts, geometries, and depth renderbuffers
     // until the context is lost.
