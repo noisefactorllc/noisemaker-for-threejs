@@ -205,6 +205,7 @@ export class NoisemakerCanvas {
     // A dispose() during any of the awaits below makes this compile stale:
     // its result belongs to a disposed canvas and must not attach.
     const generation = this._lifecycleGeneration
+    const previousDsl = this._currentDsl
     this._currentDsl = dsl
     const recovering = this._isContextLost
     let graph
@@ -228,6 +229,7 @@ export class NoisemakerCanvas {
       // An error from a build the canvas was disposed during is the disposed
       // canvas's, not the caller's.
       if (generation !== this._lifecycleGeneration) return null
+      if (this._currentDsl === dsl) this._currentDsl = previousDsl
       throw error
     }
     if (generation !== this._lifecycleGeneration) {

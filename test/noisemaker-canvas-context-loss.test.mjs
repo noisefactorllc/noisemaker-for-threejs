@@ -125,6 +125,33 @@ async function runCase (page, name) {
       nc.renderFrame(0.5)
       return { changed: nc.canvas !== original, events, pixels: sanity(nc) }
     }
+    if (caseName === 'rejected-recompile-recovery') {
+      const { nc, events, lose, original } = await setup(2)
+      const prevPipeline = nc.pipeline
+      const badDsl = 'search synth\nnoise(notAParam: 1).write(o0)'
+      let rejectedCode = null
+      try {
+        await nc.compile(badDsl)
+      } catch (e) {
+        rejectedCode = e?.code || e?.name || String(e)
+      }
+      const preservedDsl = nc._currentDsl === DSL
+      const keptPipeline = nc.pipeline === prevPipeline
+      lose.loseContext()
+      await waitEvent(events, 'lost', 10000)
+      lose.restoreContext()
+      await waitEvent(events, 'restored', 10000)
+      nc.renderFrame(0.5)
+      return {
+        rejectedCode,
+        preservedDsl,
+        keptPipeline,
+        hasPipeline: nc.pipeline !== null,
+        changed: nc.canvas !== original,
+        events,
+        pixels: sanity(nc),
+      }
+    }
     if (caseName === 'no-restore-compile') {
       const { nc, events, lose, original } = await setup(2)
       lose.loseContext()
@@ -341,6 +368,14 @@ test('NoisemakerCanvas recovers on a fresh canvas after a lost WebGL context', {
     assert.equal(restore.pixels.w, 128)
     assert.equal(restore.pixels.len, 128 * 128 * 4)
     assert.ok(restore.pixels.nonzero, 'restore: the rebuilt pipeline renders')
+
+    const rejectedRecovery = await runCase(page, 'rejected-recompile-recovery')
+    assert.equal(rejectedRecovery.rejectedCode, 'ERR_COMPILATION_FAILED', 'rejected recompile: compile fails with ERR_COMPILATION_FAILED')
+    assert.ok(rejectedRecovery.preservedDsl, 'rejected recompile: _currentDsl stays on the previous valid DSL')
+    assert.ok(rejectedRecovery.keptPipeline, 'rejected recompile: working pipeline remains active')
+    assert.ok(rejectedRecovery.hasPipeline, 'rejected recompile: recovery leaves pipeline non-null')
+    assert.ok(rejectedRecovery.events.includes('restored'), 'rejected recompile: recovery invokes onContextRestored')
+    assert.ok(rejectedRecovery.pixels.nonzero, 'rejected recompile: rebuilt valid pipeline renders')
 
     const noRestore = await runCase(page, 'no-restore-compile')
     assert.ok(noRestore.changed, 'compile on a lost context: the renderer moves to a fresh canvas')
