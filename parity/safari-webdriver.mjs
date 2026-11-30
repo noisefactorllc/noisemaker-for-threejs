@@ -165,24 +165,12 @@ class SafariBrowser {
   }
 
   async newPage () {
-    // Safari's first launch on an idle runner can miss its session deadline:
-    // safaridriver answers HTTP 500 "session not created ... timed out ...
-    // waiting for its RWIApplication to appear". Retry only that transient, a
-    // bounded number of times; every other session failure fails immediately.
-    const transient = /session not created|timed out/i
-    for (let attempt = 1; ; attempt++) {
-      try {
-        const value = await webdriverCommand(this.port, 'POST', '/session', { capabilities: { alwaysMatch: { browserName: 'safari' } } }, 120000)
-        if (!value?.sessionId) throw new Error('safaridriver created no session')
-        this.browserVersion = value.capabilities?.browserVersion || ''
-        const page = new SafariPage(this, value.sessionId)
-        this.pages.add(page)
-        return page
-      } catch (error) {
-        if (attempt >= 3 || !transient.test(error.message)) throw error
-        await sleep(5000)
-      }
-    }
+    const value = await webdriverCommand(this.port, 'POST', '/session', { capabilities: { alwaysMatch: { browserName: 'safari' } } }, 120000)
+    if (!value?.sessionId) throw new Error('safaridriver created no session')
+    this.browserVersion = value.capabilities?.browserVersion || ''
+    const page = new SafariPage(this, value.sessionId)
+    this.pages.add(page)
+    return page
   }
 
   version () {
