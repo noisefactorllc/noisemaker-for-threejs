@@ -250,6 +250,7 @@ export class NoisemakerCanvas {
     }
     const previousPipeline = this.pipeline
     this.pipeline = pipeline
+    this._frameCount = 0
     if (previousPipeline && previousPipeline !== pipeline) {
       try {
         previousPipeline.dispose()
