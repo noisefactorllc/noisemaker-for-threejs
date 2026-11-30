@@ -18,8 +18,6 @@ globalThis.document = globalThis.document || {
 
 const { ThreeBackend } = await import('../src/backend/three-backend.js')
 
-// Minimal mock context tracking GL buffer create/delete balance, mirroring the
-// reference resource-lifecycle harness (upstream test_webgl2_resource_lifecycle).
 function makeMockRenderer() {
   const buffers = []
   const deletedBuffers = []
