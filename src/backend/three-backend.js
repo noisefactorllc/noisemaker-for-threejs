@@ -372,7 +372,14 @@ export class ThreeBackend extends Backend {
    * @param {object} program - An entry of this.programs
    */
   releaseProgram(program) {
-    program?.material?.dispose()
+    if (!program) return
+    if (program.uniformBlocks) {
+      for (const block of program.uniformBlocks) {
+        if (block?.buffer) this.gl?.deleteBuffer?.(block.buffer)
+      }
+      program.uniformBlocks = null
+    }
+    program.material?.dispose?.()
   }
 
   // --- surface name resolution (mirrors webgl2.parseGlobalName) ---
@@ -1116,7 +1123,7 @@ export class ThreeBackend extends Backend {
 
   destroy() {
     for (const id of Array.from(this.textures.keys())) this.destroyTexture(id)
-    for (const { material } of this.programs.values()) material?.dispose?.()
+    for (const program of this.programs.values()) this.releaseProgram(program)
     this.programs.clear()
     // Release what the per-frame paths accumulate; without this, disposing a pipeline
     // (NoisemakerCanvas/Texture/Pass) leaks hosts, geometries, and depth renderbuffers

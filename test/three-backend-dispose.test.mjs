@@ -25,6 +25,8 @@ function makeMockRenderer() {
   const deletedRenderbuffers = []
   const glTextures = []
   const deletedTextures = []
+  const glBuffers = []
+  const deletedBuffers = []
   const propsMap = new WeakMap()
 
   const gl = {
@@ -43,6 +45,10 @@ function makeMockRenderer() {
     RGBA: 0x1908,
     UNSIGNED_BYTE: 0x1401,
     UNPACK_FLIP_Y_WEBGL: 0x9240,
+    ACTIVE_UNIFORM_BLOCKS: 0x8a36,
+    UNIFORM_BLOCK_DATA_SIZE: 0x8a40,
+    UNIFORM_BUFFER: 0x8a11,
+    DYNAMIC_DRAW: 0x88e8,
     createRenderbuffer() {
       const rb = { id: renderbuffers.length + 1 }
       renderbuffers.push(rb)
@@ -63,6 +69,18 @@ function makeMockRenderer() {
     texParameteri() {},
     pixelStorei() {},
     texImage2D() {},
+    getProgramParameter(_p, pname) { return pname === 0x8a36 ? 1 : 0 },
+    getActiveUniformBlockName() { return 'NoiseUniforms' },
+    getActiveUniformBlockParameter() { return 64 },
+    createBuffer() {
+      const buf = { id: glBuffers.length + 1 }
+      glBuffers.push(buf)
+      return buf
+    },
+    deleteBuffer(buf) { deletedBuffers.push(buf) },
+    bindBuffer() {},
+    bufferData() {},
+    uniformBlockBinding() {},
   }
 
   const renderer = {
@@ -73,6 +91,10 @@ function makeMockRenderer() {
         return propsMap.get(obj)
       },
     },
+    compile(scene) {
+      const mat = scene?.children?.[0]?.material
+      if (mat) propsMap.set(mat, { currentProgram: { program: { id: 1 } } })
+    },
     resetState() {},
     getRenderTarget() { return null },
     setRenderTarget() {},
@@ -81,7 +103,7 @@ function makeMockRenderer() {
     render() {},
   }
 
-  return { renderer, gl, renderbuffers, deletedRenderbuffers, glTextures, deletedTextures }
+  return { renderer, gl, renderbuffers, deletedRenderbuffers, glTextures, deletedTextures, glBuffers, deletedBuffers }
 }
 
 // An owned render target + texture-info record, as createTexture would leave them.
@@ -239,4 +261,47 @@ test('a rejected compile keeps the accepted programs and releases the candidate'
   assert.equal(backend.programs.get('kept')?.material, kept, 'the accepted program stayed')
   assert.ok(!backend.programs.has('cand0'), 'the rejected candidate left the program map')
   assert.ok(!keptDisposed, 'the accepted program material was not disposed')
+})
+
+test('releaseProgram deletes uniform block GL buffers once and leaves zero live buffers', async () => {
+  const { renderer, glBuffers, deletedBuffers } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+
+  await backend.compileProgram('noise', {
+    glsl: 'void main() {}\n',
+    uniformLayout: { seed: { slot: 0, components: 'x' } },
+  })
+  const prog = backend.programs.get('noise')
+  backend.ensureUniformBlocks(prog, prog.material)
+  assert.equal(glBuffers.length, 1, 'ensureUniformBlocks created one UBO')
+  assert.equal(deletedBuffers.length, 0)
+
+  backend.releaseProgram(prog)
+  assert.equal(deletedBuffers.length, 1, 'releaseProgram deleted the UBO')
+  assert.equal(deletedBuffers[0], glBuffers[0])
+  assert.equal(glBuffers.length - deletedBuffers.length, 0, 'zero live GL buffers remain')
+
+  // Repeated cleanup must not double-delete a handle.
+  backend.releaseProgram(prog)
+  backend.destroy()
+  assert.equal(deletedBuffers.length, 1, 'repeated releaseProgram and destroy do not double-delete')
+})
+
+test('destroy() deletes uniform block GL buffers across repeated compile and destroy cycles', async () => {
+  const { renderer, glBuffers, deletedBuffers } = makeMockRenderer()
+
+  for (let i = 0; i < 5; i++) {
+    const backend = new ThreeBackend(renderer)
+    await backend.compileProgram(`noise_${i}`, {
+      glsl: 'void main() {}\n',
+      uniformLayout: { seed: { slot: 0, components: 'x' } },
+    })
+    const prog = backend.programs.get(`noise_${i}`)
+    backend.ensureUniformBlocks(prog, prog.material)
+    backend.destroy()
+  }
+
+  assert.equal(glBuffers.length, 5, 'five UBOs created across five cycles')
+  assert.equal(deletedBuffers.length, 5, 'all five UBOs deleted across five cycles')
+  assert.deepEqual(deletedBuffers, glBuffers)
 })
