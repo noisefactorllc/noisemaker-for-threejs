@@ -367,3 +367,57 @@ test('createTexture overwriting a caller-owned setExternalTexture record does no
   backend.createTexture('caller_tex', { width: 4, height: 4, format: 'rgba8' })
   assert.ok(!callerDisposed, 'caller-owned external texture must not be disposed')
 })
+
+test('compileProgram replacement releases the previous material and uniform buffers', async () => {
+  const { renderer, glBuffers, deletedBuffers } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+  const spec = { glsl: 'void main() {}\n', uniformLayout: { seed: { slot: 0, components: 'x' } } }
+  try {
+    await backend.compileProgram('replace', spec)
+    const first = backend.programs.get('replace')
+    backend.ensureUniformBlocks(first, first.material)
+    const firstBuffer = glBuffers.at(-1)
+    let disposed = 0
+    first.material.addEventListener('dispose', () => { disposed++ })
+
+    await backend.compileProgram('retained', spec)
+    const retained = backend.programs.get('retained')
+    backend.ensureUniformBlocks(retained, retained.material)
+    let retainedDisposed = false
+    retained.material.addEventListener('dispose', () => { retainedDisposed = true })
+
+    await backend.compileProgram('replace', spec)
+    assert.equal(disposed, 1, 'replacement must dispose the previous material')
+    assert.deepEqual(deletedBuffers, [firstBuffer], 'replacement must release only the previous UBO')
+    assert.equal(backend.programs.get('retained'), retained)
+    assert.equal(retainedDisposed, false)
+    assert.notEqual(backend.programs.get('replace'), first)
+    assert.equal(first.uniformBlocks, null)
+  } finally {
+    backend.destroy()
+  }
+})
+
+test('compileProgram returns the stored record for rollback buffer cleanup', async () => {
+  const { renderer, glBuffers, deletedBuffers } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+  try {
+    const returned = await backend.compileProgram('candidate', {
+      glsl: 'void main() {}\n',
+      uniformLayout: { seed: { slot: 0, components: 'x' } },
+    })
+    const stored = backend.programs.get('candidate')
+    backend.ensureUniformBlocks(stored, stored.material)
+    let disposed = false
+    stored.material.addEventListener('dispose', () => { disposed = true })
+
+    assert.equal(returned, stored, 'rollback must receive the complete stored record')
+    backend.releaseProgram(returned)
+    assert.equal(disposed, true)
+    assert.deepEqual(deletedBuffers, glBuffers)
+    backend.releaseProgram(returned)
+    assert.deepEqual(deletedBuffers, glBuffers, 'repeated cleanup must not delete buffers twice')
+  } finally {
+    backend.destroy()
+  }
+})

@@ -361,8 +361,10 @@ export class ThreeBackend extends Backend {
       depthWrite: false,
       blending: THREE.NoBlending,
     })
-    this.programs.set(id, { material, spec, uniformSizes: parseUniformSizes(source) })
-    return { material }
+    const program = { material, spec, uniformSizes: parseUniformSizes(source) }
+    this.releaseProgram(this.programs.get(id))
+    this.programs.set(id, program)
+    return program
   }
 
   /**
