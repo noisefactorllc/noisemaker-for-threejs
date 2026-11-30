@@ -2,23 +2,17 @@ import { test } from 'node:test'
 import assert from 'node:assert'
 import { createServer } from 'node:http'
 import { createReadStream, existsSync, statSync } from 'node:fs'
-import { dirname, extname, join, resolve } from 'node:path'
+import { dirname, extname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 import { chromiumLaunchArgs } from '../parity/launch-args.mjs'
 
-// Port of the edge-tie legs of upstream shaders/tests/test_landscape_edge_ties.mjs
-// (noisemaker 96f336c..3d79815: 3d79815 "Pin isometric voxel ray arithmetic in
-// renderLandscape3d for backend parity") onto the PUBLISHED engine bundle through
-// this port's own backends. A voxel ray that passes through the edge shared by
-// two cell boundaries crosses both at one distance, so a pixel on such an edge
-// must show what the pixels beside it show wherever the surface is one
-// continuous wall. The pinned-arithmetic isometric path serves that behavior;
-// the adapter executes the served bundle verbatim, so this test asserts it on
-// the golden (WebGL2Backend) and the candidate (ThreeBackend): the center
-// column of the measured program shows the wall its neighbors show, and every
-// edge-tie panY offset, the portrait width-fit framing included, renders
-// full-frame byte-identical across the two backends.
+// A voxel ray that passes through the edge shared by two cell boundaries
+// crosses both at one distance and enters the cell beyond the edge. Whether
+// the two crossings compare equal depends on how a shader compiler rounds the
+// ray, so a pixel on such an edge must show what the pixels beside it show
+// wherever the surface is one continuous wall. Each case here puts its rays
+// on such edges by its shape, so the crossings are equal on every compiler.
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const mime = {
   '.html': 'text/html',
@@ -119,7 +113,7 @@ function requestHandler (request, response) {
     return
   }
   const path = join(repoRoot, requestPath)
-  if (!path.startsWith(repoRoot) || !existsSync(path) || !statSync(path).isFile()) {
+  if ((!path.startsWith(repoRoot + sep) && path !== repoRoot) || !existsSync(path) || !statSync(path).isFile()) {
     response.statusCode = 404
     response.end('not found')
     return
@@ -170,10 +164,12 @@ async function startServer () {
 }
 
 // The default heightmap3d program at volume size x128 on a 257 by 129 frame, as
-// upstream's parity run renders it. The frame is an odd number of pixels wide
-// and the program has no horizontal pan, so the rays of its center column cross
-// x and z boundaries at one distance. The measured pixel sits on such an edge.
-// (Upstream's program, measured pixel and panY offsets, verbatim.)
+// a port's parity run renders it. The frame is an odd number of pixels wide and
+// the program has no horizontal pan, so the rays of its center column cross x
+// and z boundaries at one distance. The measured pixel is on such an edge: the
+// voxel beside the cell that its ray enters covers that cell's +x face, so the
+// pixel shows the cell's +z face, the wall that the pixels on both sides show.
+// `shows` is the value of that face where it was measured.
 const measured = {
   width: 257,
   height: 129,
@@ -249,8 +245,8 @@ test('renderLandscape3d edge-tie rays show the wall the neighboring voxels leave
       return { width, height, data: result.data }
     }
 
-    // Every backend and frame is measured before the verdict, so one run shows
-    // each failure. (Upstream's structure, verbatim.)
+    // Every backend and view is checked before the verdict, so one run shows
+    // each failure.
     const failures = []
     const frames = { webgl2: {}, three: {} }
     for (const backend of BACKENDS) {
@@ -285,10 +281,11 @@ test('renderLandscape3d edge-tie rays show the wall the neighboring voxels leave
       if (!shown.every((value, c) => Math.abs(value - measured.shows[c]) <= 2)) {
         failures.push(`${backend}: the measured pixel ${measured.x},${measured.y} looks at the lit wall through a voxel edge, and shows ${shown.join(',')}, not its +z face ${measured.shows.join(',')}`)
       }
-      // Portrait framing exercises the width-fit branch of the isometric span.
+      // Portrait framing of the same program exercises the width-fit branch of
+      // the isometric span calculation across both backends.
       frames[backend].portrait = await frame({ panY: -0.18, width: measured.height, height: measured.width, backend })
-      // Vertical pan offsets near -0.18 whose isometric rays graze voxel edges;
-      // both backends must match across the entire frame.
+      // Vertical pan offsets near -0.18 whose isometric rays graze voxel edges on
+      // this 257 by 129 frame; both backends must match across the entire frame.
       frames[backend].sweep = []
       for (const panY of measured.panSweep) {
         frames[backend].sweep.push(await frame({ panY, width: measured.width, height: measured.height, backend }))
