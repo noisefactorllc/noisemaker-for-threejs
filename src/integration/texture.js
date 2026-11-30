@@ -17,6 +17,7 @@ export class NoisemakerTexture {
     this.width = opts.width ?? 256
     this.height = opts.height ?? 256
     this.pipeline = null
+    this._lifecycleGeneration = 0
     // Stable output the pipeline result is blitted into each frame.
     this.outputRT = new THREE.WebGLRenderTarget(this.width, this.height, {
       type: THREE.HalfFloatType,
@@ -33,15 +34,32 @@ export class NoisemakerTexture {
   }
 
   async compile(dsl) {
-    await loadEffectsForDsl(dsl)
-    const graph = compileGraph(dsl)
+    const generation = ++this._lifecycleGeneration
+    let graph
+    let pipeline
+    try {
+      await loadEffectsForDsl(dsl)
+      if (generation !== this._lifecycleGeneration) return null
+      graph = compileGraph(dsl)
+      pipeline = await createThreePipeline(graph, {
+        renderer: this.renderer,
+        width: this.width,
+        height: this.height,
+        presentToScreen: false,
+      })
+    } catch (error) {
+      if (generation !== this._lifecycleGeneration) return null
+      throw error
+    }
+    if (generation !== this._lifecycleGeneration) {
+      try {
+        pipeline.dispose()
+      } catch (error) {
+        console.warn('Failed to dispose a stale NoisemakerTexture pipeline', error)
+      }
+      return null
+    }
     const previousPipeline = this.pipeline
-    const pipeline = await createThreePipeline(graph, {
-      renderer: this.renderer,
-      width: this.width,
-      height: this.height,
-      presentToScreen: false,
-    })
     this.pipeline = pipeline
     if (previousPipeline && previousPipeline !== pipeline) {
       try {
@@ -76,6 +94,7 @@ export class NoisemakerTexture {
   }
 
   dispose() {
+    this._lifecycleGeneration++
     const pipeline = this.pipeline
     this.pipeline = null
     let firstError
