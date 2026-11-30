@@ -1,8 +1,3 @@
-// Ported from upstream shaders/tests/test_pass_fields.js (a3d53a4d, 96f336c6),
-// shaders/tests/test_reserved_choice_names.mjs (e9b37133) and
-// shaders/tests/test_pass_clear_render.mjs (26a49581): keyword-table own-property
-// lookup, resolvePassViewport origin coalescing, backend viewport precedence and
-// effect-pass clear, and the ThreeBackend mirror of the reference WebGL2 path.
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bootEngine } from '../vendor/engine.mjs'
@@ -149,7 +144,13 @@ test('ThreeBackend.applyPassViewportAndClear mirrors the reference WebGL2 execut
     viewportResolved: { x: 8, y: 12, w: 24, h: 20 }, clear: true
   })
   assert.deepEqual(calls.filter(([name]) => name === 'viewport'), [['viewport', 8, 12, 24, 20]])
-  assert.ok(calls.some(([name]) => name === 'clearColor' && calls[calls.indexOf([name]) + 1]?.[0] === 'clear') || calls.some(([name]) => name === 'clear'))
+  assert.ok(calls.some(([name, ...args]) => name === 'clearColor' && args[0] === 0 && args[1] === 0 && args[2] === 0 && args[3] === 0),
+    'a clear pass must set the transparent-black clear colour')
+  const clearColorIndex = calls.findIndex(([name]) => name === 'clearColor')
+  const clearIndex = calls.findIndex(([name]) => name === 'clear')
+  assert.ok(clearColorIndex !== -1 && clearIndex > clearColorIndex,
+    'a clear pass must clear the colour buffer after setting the clear colour')
+  assert.deepEqual(calls[clearIndex], ['clear', gl.COLOR_BUFFER_BIT])
 
   calls.length = 0
   ThreeBackend.prototype.applyPassViewportAndClear.call({ gl }, { viewport: { x: 4, y: 6, w: 16, h: 12 } })

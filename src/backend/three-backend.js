@@ -682,12 +682,6 @@ export class ThreeBackend extends Backend {
     this.renderer.setRenderTarget(null)
   }
 
-  // Mirror the reference WebGL2 executePass viewport and clear: an authored
-  // pass viewport (pipeline-resolved numbers take precedence over a raw spec)
-  // applies to texture outputs and screen, and pass.clear clears the bound
-  // colour attachments to transparent black for effect and scene passes
-  // (matching WebGPU's render-pass colour loadOp). autoClear is off, so the
-  // explicit clear is the only one.
   applyPassViewportAndClear(pass) {
     const gl = this.gl
     const viewport = pass.viewportResolved || pass.viewport
