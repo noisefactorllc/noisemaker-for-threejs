@@ -44,15 +44,16 @@ export class NoisemakerPass {
 
   async compile(dsl) {
     await loadEffectsForDsl(dsl)
-    this.graph = compileGraph(dsl)
-    if (!this.sourceIds) this.sourceIds = NoisemakerPass.detectSourceIds(this.graph)
+    const graph = compileGraph(dsl)
     const previousPipeline = this.pipeline
-    const pipeline = await createThreePipeline(this.graph, {
+    const pipeline = await createThreePipeline(graph, {
       renderer: this.renderer,
       width: this.width,
       height: this.height,
       presentToScreen: false,
     })
+    this.graph = graph
+    if (!this.sourceIds) this.sourceIds = NoisemakerPass.detectSourceIds(graph)
     this.pipeline = pipeline
     if (previousPipeline && previousPipeline !== pipeline) {
       try {
