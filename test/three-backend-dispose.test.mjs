@@ -43,6 +43,9 @@ function makeMockRenderer() {
     NEAREST: 0x2600,
     CLAMP_TO_EDGE: 0x812f,
     RGBA: 0x1908,
+    RGBA32F: 0x8814,
+    RGBA16F: 0x881a,
+    FLOAT: 0x1406,
     UNSIGNED_BYTE: 0x1401,
     UNPACK_FLIP_Y_WEBGL: 0x9240,
     ACTIVE_UNIFORM_BLOCKS: 0x8a36,
@@ -304,4 +307,63 @@ test('destroy() deletes uniform block GL buffers across repeated compile and des
   assert.equal(glBuffers.length, 5, 'five UBOs created across five cycles')
   assert.equal(deletedBuffers.length, 5, 'all five UBOs deleted across five cycles')
   assert.deepEqual(deletedBuffers, glBuffers)
+})
+
+test('createTexture on an existing id releases replaced render target, mesh depth, externalGL, and dataTexture', () => {
+  const { renderer, renderbuffers, deletedRenderbuffers, deletedTextures } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+
+  // Replace owned render target + attached mesh-depth renderbuffer.
+  const rt1 = backend.createTexture('s', { width: 4, height: 4, format: 'rgba16f' })
+  let rt1Disposed = false
+  rt1.target.addEventListener('dispose', () => { rt1Disposed = true })
+  renderer.properties.get(rt1.target).__webglFramebuffer = {}
+  backend.ensureMeshDepth(rt1.target)
+  const rb = renderbuffers.at(-1)
+  backend.createTexture('s', { width: 8, height: 8, format: 'rgba16f' })
+  assert.ok(rt1Disposed, 'replaced render target was disposed')
+  assert.ok(deletedRenderbuffers.includes(rb), 'attached mesh-depth renderbuffer was deleted on overwrite')
+
+  // Replace backend-owned externalGL handle from updateTextureFromSource.
+  backend.updateTextureFromSource('ext', { width: 4, height: 4 })
+  const ownedHandle = backend.textures.get('ext').externalGL
+  backend.createTexture('ext', { width: 4, height: 4, format: 'rgba8' })
+  assert.ok(deletedTextures.includes(ownedHandle), 'replaced externalGL handle was deleted')
+
+  // Replace DataTexture from uploadDataTexture.
+  backend.uploadDataTexture('grid', new Float32Array(16), 2, 2)
+  let gridDisposed = false
+  backend.textures.get('grid').dataTexture.addEventListener('dispose', () => { gridDisposed = true })
+  backend.createTexture('grid', { width: 4, height: 4, format: 'rgba8' })
+  assert.ok(gridDisposed, 'replaced dataTexture was disposed')
+})
+
+test('uploadMeshData on an id previously occupied by uploadDataTexture disposes the replaced dataTexture and topDownTarget', () => {
+  const { renderer } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+
+  backend.uploadDataTexture('global_m_positions', new Float32Array(16), 2, 2)
+  let dataDisposed = false
+  backend.textures.get('global_m_positions').dataTexture.addEventListener('dispose', () => { dataDisposed = true })
+  const topDown = new THREE.WebGLRenderTarget(2, 2)
+  let topDownDisposed = false
+  topDown.addEventListener('dispose', () => { topDownDisposed = true })
+  backend.textures.get('global_m_positions').topDownTarget = topDown
+
+  backend.uploadMeshData('m', new Float32Array(16), new Float32Array(16), new Float32Array(16), 2, 2, 4)
+  assert.ok(dataDisposed, 'replaced dataTexture was disposed by _uploadMeshTexture')
+  assert.ok(topDownDisposed, 'replaced topDownTarget was disposed by _uploadMeshTexture')
+})
+
+test('createTexture overwriting a caller-owned setExternalTexture record does not dispose the caller texture', () => {
+  const { renderer } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+
+  const callerTex = new THREE.Texture()
+  let callerDisposed = false
+  callerTex.addEventListener('dispose', () => { callerDisposed = true })
+  backend.setExternalTexture('caller_tex', callerTex, 4, 4)
+
+  backend.createTexture('caller_tex', { width: 4, height: 4, format: 'rgba8' })
+  assert.ok(!callerDisposed, 'caller-owned external texture must not be disposed')
 })
