@@ -3,6 +3,7 @@
 // script it receives in Node against a fake window, so the shim's request,
 // evaluate, console relay and session lifecycle are exercised without Safari.
 import assert from 'node:assert/strict'
+import { request } from 'node:http'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -88,6 +89,96 @@ test('a page without the console recorder reports a pageerror instead of zero er
     assert.deepEqual(errors, ['console recorder absent: console output was not observed'])
   } finally {
     await browser.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+const FLAKY_DRIVER = FAKE_DRIVER
+  .replace("let opened = 0\n", "let opened = 0\nlet sessionAttempts = 0\nconst mode = process.env.NM_FAKE_SESSION_MODE || 'transient-then-ok'\n")
+  .replace(`    if (req.method === 'POST' && req.url === '/session') {
+      if (active) return send(res, 500, { error: 'session not created', message: 'one session at a time' })
+      if (json.capabilities?.alwaysMatch?.browserName !== 'safari') return send(res, 400, { error: 'invalid argument', message: 'browserName' })
+      active = 'session-' + (++opened)
+      return send(res, 200, { sessionId: active, capabilities: { browserName: 'Safari', browserVersion: '26.0' } })
+    }`, `    if (req.method === 'POST' && req.url === '/session') {
+      if (active) return send(res, 500, { error: 'unknown error', message: 'driver stopped' })
+      sessionAttempts++
+      if (mode === 'always-transient' || (mode === 'transient-then-ok' && sessionAttempts === 1)) {
+        return send(res, 500, { error: 'session not created', message: 'The session timed out while connecting to a Safari instance. The following asynchronous operation timed out: Finding or launching a compatible local Safari and waiting for its RWIApplication to appear and become ready.' })
+      }
+      if (json.capabilities?.alwaysMatch?.browserName !== 'safari') return send(res, 400, { error: 'invalid argument', message: 'browserName' })
+      active = 'session-' + (++opened)
+      return send(res, 200, { sessionId: active, capabilities: { browserName: 'Safari', browserVersion: '26.0' } })
+    }`)
+  .replace("return send(res, 200, { visited, opened })", "return send(res, 200, { visited, opened, sessionAttempts })")
+
+function visitedState (browser) {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: '127.0.0.1', port: browser.port, path: '/visited' }, (res) => {
+      const chunks = []
+      res.on('data', (chunk) => chunks.push(chunk))
+      res.on('end', () => {
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')).value) } catch (error) { reject(error) }
+      })
+    })
+    req.on('error', reject)
+    req.end()
+  })
+}
+
+test('newPage retries the transient Safari session deadline once and then succeeds', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'threejs-safaridriver-'))
+  const driver = join(dir, 'fake-safaridriver.mjs')
+  writeFileSync(driver, FLAKY_DRIVER)
+  const browser = await safari.launch({ executable: process.execPath, driverArgs: [driver], timeout: 20000 })
+  try {
+    const page = await browser.newPage()
+    assert.equal(browser.version(), '26.0')
+    assert.equal(browser.process().exitCode, null)
+    const state = await visitedState(browser)
+    assert.equal(state.sessionAttempts, 2, 'the transient 500 must be retried exactly once')
+    await page.close()
+  } finally {
+    await browser.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('newPage rethrows a non-transient session failure immediately', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'threejs-safaridriver-'))
+  const driver = join(dir, 'fake-safaridriver.mjs')
+  writeFileSync(driver, FLAKY_DRIVER)
+  const browser = await safari.launch({ executable: process.execPath, driverArgs: [driver], timeout: 20000 })
+  try {
+    const page = await browser.newPage()
+    const started = Date.now()
+    await assert.rejects(browser.newPage(), /driver stopped/)
+    assert.ok(Date.now() - started < 4000, 'a non-transient session failure must not wait out the retry sleeps')
+    const state = await visitedState(browser)
+    assert.equal(state.sessionAttempts, 2, 'a non-transient session failure must not be retried')
+    await page.close()
+  } finally {
+    await browser.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('newPage stops after three transient session attempts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'threejs-safaridriver-'))
+  const driver = join(dir, 'fake-safaridriver.mjs')
+  writeFileSync(driver, FLAKY_DRIVER)
+  process.env.NM_FAKE_SESSION_MODE = 'always-transient'
+  try {
+    const browser = await safari.launch({ executable: process.execPath, driverArgs: [driver], timeout: 20000 })
+    try {
+      await assert.rejects(browser.newPage(), /timed out/)
+      const state = await visitedState(browser)
+      assert.equal(state.sessionAttempts, 3, 'the retry must stop at three attempts')
+    } finally {
+      await browser.close()
+    }
+  } finally {
+    delete process.env.NM_FAKE_SESSION_MODE
     rmSync(dir, { recursive: true, force: true })
   }
 })
