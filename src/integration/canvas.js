@@ -140,7 +140,11 @@ export class NoisemakerCanvas {
     this._clearContextRecovery()
     if (!this._isContextLost) return
     console.log('[NoisemakerCanvas] WebGL context restored, rebuilding on a fresh canvas...')
-    await this._queueCompile(() => this._recoverAfterContextLoss())
+    try {
+      await this._queueCompile(() => this._recoverAfterContextLoss())
+    } catch (error) {
+      console.error('[NoisemakerCanvas] Failed to rebuild after context restore:', error)
+    }
   }
 
   /**
