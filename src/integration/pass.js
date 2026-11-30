@@ -35,7 +35,8 @@ export class NoisemakerPass {
     this.loopDuration = opts.loopDuration ?? 4
     this.time = opts.time ?? null
     // Which external input id(s) the scene binds to. null = auto-detect media `*_step_N`.
-    this.sourceIds = opts.sourceId ? [opts.sourceId] : null
+    this._explicitSourceIds = opts.sourceId ? [opts.sourceId] : null
+    this.sourceIds = this._explicitSourceIds ? [...this._explicitSourceIds] : null
     this.pipeline = null
     this.graph = null
     this._elapsed = 0
@@ -53,7 +54,9 @@ export class NoisemakerPass {
       presentToScreen: false,
     })
     this.graph = graph
-    if (!this.sourceIds) this.sourceIds = NoisemakerPass.detectSourceIds(graph)
+    this.sourceIds = this._explicitSourceIds
+      ? [...this._explicitSourceIds]
+      : NoisemakerPass.detectSourceIds(graph)
     this.pipeline = pipeline
     if (previousPipeline && previousPipeline !== pipeline) {
       try {

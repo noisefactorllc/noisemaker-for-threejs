@@ -149,6 +149,60 @@ test('NoisemakerPass.compile preserves explicit sourceId across failed and succe
     await pass.compile('search synth\nmedia().write(o0)')
     assert.equal(pass.graph, pass.pipeline.graph)
     assert.deepEqual(pass.sourceIds, ['customTex_step_0'])
+
+    await pass.compile('search synth\nnoise().write(o0)')
+    assert.equal(pass.graph, pass.pipeline.graph)
+    assert.deepEqual(pass.sourceIds, ['customTex_step_0'])
+  } finally {
+    pass.dispose()
+  }
+})
+
+test('NoisemakerPass.compile refreshes auto-detected sourceIds across generative and filter recompiles', async () => {
+  let failInit = false
+  const pass = new NoisemakerPass(createMockRenderer(() => failInit), { width: 64, height: 64 })
+  try {
+    await pass.compile('search synth\nnoise().write(o0)')
+    assert.deepEqual(pass.sourceIds, [])
+
+    await pass.compile('search synth\nmedia().write(o0)')
+    assert.deepEqual(pass.sourceIds, ['imageTex_step_0'])
+
+    const boundFilter = []
+    const origFilterBind = pass.pipeline.backend.setExternalTexture.bind(pass.pipeline.backend)
+    pass.pipeline.backend.setExternalTexture = (id, tex, w, h) => {
+      boundFilter.push({ id, tex, w, h })
+      return origFilterBind(id, tex, w, h)
+    }
+    pass.pipeline.render = () => {}
+    pass.pipeline.backend.getPresentedTexture = () => ({})
+    pass.pipeline.backend.blitToTarget = () => {}
+    const sceneTexture = { isTexture: true }
+    pass.render(pass.renderer, null, { texture: sceneTexture, width: 64, height: 64 }, 0.016)
+    assert.deepEqual(boundFilter, [{ id: 'imageTex_step_0', tex: sceneTexture, w: 64, h: 64 }])
+
+    // Failed recompile must preserve active filter sourceIds.
+    failInit = true
+    await assert.rejects(
+      () => pass.compile('search synth\nnoise().write(o0)'),
+      /simulated pipeline init failure/,
+    )
+    assert.deepEqual(pass.sourceIds, ['imageTex_step_0'])
+
+    // Recompiling filter back into generative clears auto-detected sourceIds and skips external binding.
+    failInit = false
+    await pass.compile('search synth\nnoise().write(o0)')
+    assert.deepEqual(pass.sourceIds, [])
+
+    const boundGen = []
+    pass.pipeline.backend.setExternalTexture = (id, tex, w, h) => {
+      boundGen.push({ id, tex, w, h })
+    }
+    pass.pipeline.render = () => {}
+    pass.pipeline.backend.getPresentedTexture = () => ({})
+    pass.pipeline.backend.blitToTarget = () => {}
+    pass.render(pass.renderer, null, { texture: sceneTexture, width: 64, height: 64 }, 0.016)
+    assert.deepEqual(boundGen, [])
   } finally {
     pass.dispose()
   }
