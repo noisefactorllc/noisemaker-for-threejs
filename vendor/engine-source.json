@@ -1,6 +1,6 @@
 {
-  "version": "1.5.33",
-  "source": "015fd5e2e1c1d19de8a531f073ef4d8483929848",
+  "version": "1.5.37",
+  "source": "fbe0ff3f41dc78cb8956fb2003f870f50a083fa9",
   "baseline": "478f94eae7ebe34116dfc661ac52b373b884008b",
   "overrides": {
     "shaders/src/lang/parser.js": {
@@ -25,7 +25,7 @@
     },
     "shaders/src/runtime/pipeline.js": {
       "inputSha256": "5bbf1a206356a9aab01fe53791d7c0b09dc7c0679f41d0db4a02934cf580fdd7",
-      "outputSha256": "3a63c1fde5f4424a1842af7517c8bc80a3219523a36c2a42ad23322eea386b86"
+      "outputSha256": "2c6956e60f2898e07230bfba5b52b030b3b980339673dcb8141789505bdd1df0"
     },
     "shaders/src/renderer/canvas.js": {
       "inputSha256": "88562e975e699bfc27d42349a5b1febb2bddcb498b64c6c477f3c4b827d1510d",
