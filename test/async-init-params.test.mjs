@@ -2,15 +2,21 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { bootEngine } from '../vendor/engine.mjs'
 
-// GAP-116 regression, ported from upstream shaders/tests/test_async_init_params.js:
-// Pipeline.initAsyncEffects() started asyncInit with no params, so on an initial
-// compile (globalUniforms still empty) asyncInit(context.params) received {} and
-// CPU overlays drew from effect defaults instead of the program's DSL arguments
-// until a later setUniform()/applyStepParameterValues() regen. initAsyncEffects
-// must deliver each node's compiled pass.uniforms (with the effect's globals
-// defaults as fallback) to _startAsyncInit on initial compile and hot recompile.
+// GAP-116 regression: Pipeline.initAsyncEffects() started asyncInit with no
+// params, so on an initial compile (globalUniforms still empty)
+// asyncInit(context.params) received {} and the overlay ignored the
+// program's DSL arguments until a later applyStepParameterValues()/
+// setUniform() regen. initAsyncEffects must deliver each node's compiled
+// pass.uniforms (with the effect's globals defaults as fallback) to
+// _startAsyncInit on initial compile and hot recompile.
 
 const { core, compileGraph, Pipeline, Backend, Effect } = await bootEngine()
+
+// ---------------------------------------------------------------------------
+
+// Probe effect: config-authored asyncInit (the same shape a Portable
+// definition takes through new Effect(definition)), recording the params
+// every asyncInit context delivers.
 
 const recorded = []
 
@@ -95,6 +101,8 @@ core.registerEffect(plainDef.func, plainProbe)
 core.registerEffect(`synth.${plainDef.func}`, plainProbe)
 core.registerOp(`synth.${plainDef.func}`, { name: plainDef.func, args: [] })
 core.registerStarterOps([`synth.${plainDef.func}`])
+
+// ---------------------------------------------------------------------------
 
 class RecordingBackend extends Backend {
   constructor () {
