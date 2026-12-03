@@ -39,9 +39,6 @@ export function applyPatch(source, patchText) {
   return [...result, ...lines.slice(cursor)].join('\n')
 }
 
-// Windows checkouts may carry CRLF line endings. \r is a line terminator, so
-// a CRLF patch defeats the ^--- a/ path capture below and the whole Windows
-// parity matrix fails in vendor setup. Normalize before parsing.
 export function parsePatchSections(patchText) {
   const patches = new Map()
   for (const section of patchText.replace(/\r\n/g, '\n').split(/(?=^--- a\/)/m).filter(Boolean)) {
