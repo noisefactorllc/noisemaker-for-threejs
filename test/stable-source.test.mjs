@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
 import { bootEngine } from '../vendor/engine.mjs'
-import { applyPatch } from '../vendor/build-stable-core.mjs'
+import { applyPatch, parsePatchSections } from '../vendor/build-stable-core.mjs'
 import { bootCore, registerEffectInstance, finalizeEnums } from '../src/effects/register-effect.js'
 
 const { core: candidate, compileGraph } = await bootEngine()
@@ -33,6 +33,23 @@ const canonicalGraph = graph => {
   }
   return values(stable)
 }
+
+test('stable-core patch parsing and application tolerate CRLF checkouts', () => {
+  const patchLf = readFileSync(new URL('../vendor/stable-core.patch', import.meta.url), 'utf8')
+  assert.ok(patchLf.length > 0)
+  assert.ok(!patchLf.includes('\r'))
+  const patchCrLf = patchLf.replace(/\n/g, '\r\n')
+  const lf = parsePatchSections(patchLf)
+  const crlf = parsePatchSections(patchCrLf)
+  assert.deepEqual([...crlf.keys()], [...lf.keys()])
+  for (const [path, section] of lf) assert.equal(crlf.get(path), section, path)
+  const source = ['const a = 1', 'const b = 2', 'const c = 3'].join('\n')
+  const hunk = ['--- a/synth.js', '@@ -2,1 +2,1 @@', '-const b = 2', '+const b = 20'].join('\n')
+  const expected = applyPatch(source, hunk)
+  assert.equal(expected, ['const a = 1', 'const b = 20', 'const c = 3'].join('\n'))
+  assert.equal(applyPatch(source, hunk.replace(/\n/g, '\r\n')), expected)
+  assert.equal(applyPatch(source.replace(/\n/g, '\r\n'), hunk.replace(/\n/g, '\r\n')), expected)
+})
 
 test('stable fixture graphs agree with the independent published compiler', () => {
   const directory = new URL('../parity/programs/', import.meta.url)

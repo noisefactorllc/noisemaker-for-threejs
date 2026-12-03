@@ -10,10 +10,10 @@ const patch = await readFile(new URL('stable-core.patch', here), 'utf8')
 const hash = text => createHash('sha256').update(text).digest('hex')
 
 export function applyPatch(source, patchText) {
-  const lines = source.split('\n')
+  const lines = source.replace(/\r\n/g, '\n').split('\n')
   const result = []
   let cursor = 0
-  for (const section of patchText.split(/(?=^@@ )/m).slice(1)) {
+  for (const section of patchText.replace(/\r\n/g, '\n').split(/(?=^@@ )/m).slice(1)) {
     const [header, ...body] = section.replace(/\n$/, '').split('\n')
     const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(header)
     if (!match) throw new Error('Invalid stable-core patch header')
@@ -39,12 +39,20 @@ export function applyPatch(source, patchText) {
   return [...result, ...lines.slice(cursor)].join('\n')
 }
 
-const patches = new Map()
-for (const section of patch.split(/(?=^--- a\/)/m).filter(Boolean)) {
-  const path = /^--- a\/(.+)\n/.exec(section)?.[1]
-  if (!path || patches.has(path)) throw new Error('Invalid stable-core patch path')
-  patches.set(path, section)
+// Windows checkouts may carry CRLF line endings. \r is a line terminator, so
+// a CRLF patch defeats the ^--- a/ path capture below and the whole Windows
+// parity matrix fails in vendor setup. Normalize before parsing.
+export function parsePatchSections(patchText) {
+  const patches = new Map()
+  for (const section of patchText.replace(/\r\n/g, '\n').split(/(?=^--- a\/)/m).filter(Boolean)) {
+    const path = /^--- a\/(.+)\n/.exec(section)?.[1]
+    if (!path || patches.has(path)) throw new Error('Invalid stable-core patch path')
+    patches.set(path, section)
+  }
+  return patches
 }
+
+const patches = parsePatchSections(patch)
 
 async function fetchSource(revision, path) {
   const url = new URL(`noisemaker/source-cache/${revision}/${path}`, here)
