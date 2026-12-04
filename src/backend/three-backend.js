@@ -268,6 +268,9 @@ export class ThreeBackend extends Backend {
 
   // --- texture management ---
   createTexture(id, spec) {
+    // Re-creating a texture on an existing id replaces the old record; release its
+    // GPU resources first (mirrors updateTextureFromSource), never the caller texture.
+    if (this.textures.has(id)) this.destroyTexture(id)
     const width = spec.width | 0
     const height = spec.height | 0
     const rt = new THREE.WebGLRenderTarget(width, height, {
@@ -372,7 +375,7 @@ export class ThreeBackend extends Backend {
     if (previous && previous !== entry && !this._retainedPrograms?.has(previous)) {
       this.releaseProgram(previous)
     }
-    return { material }
+    return entry
   }
 
   /**
@@ -1041,8 +1044,17 @@ export class ThreeBackend extends Backend {
   _uploadMeshTexture(texId, data, width, height, internalFormat, formatName) {
     const gl = this.gl
     let info = this.textures.get(texId)
-    // Replacing an owned render target releases it (mirrors setExternalTexture).
-    if (info?.target && !info.external) this.destroyTexture(texId)
+    // Replacing an owned record releases the old GPU resources (mirrors updateTextureFromSource).
+    if (info?.target && !info.external) {
+      this.destroyTexture(texId)
+      info = null
+    } else if (info?.dataTexture) {
+      info.dataTexture.dispose()
+    }
+    if (info?.topDownTarget) {
+      info.topDownTarget.dispose()
+      info.topDownTarget = null
+    }
     if (!info?.externalGL || info.width !== width || info.height !== height) {
       if (info?.externalGL) gl.deleteTexture(info.externalGL)
       const handle = gl.createTexture()

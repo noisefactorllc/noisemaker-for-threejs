@@ -35,24 +35,46 @@ export class NoisemakerPass {
     this.loopDuration = opts.loopDuration ?? 4
     this.time = opts.time ?? null
     // Which external input id(s) the scene binds to. null = auto-detect media `*_step_N`.
-    this.sourceIds = opts.sourceId ? [opts.sourceId] : null
+    this._explicitSourceIds = opts.sourceId ? [opts.sourceId] : null
+    this.sourceIds = this._explicitSourceIds ? [...this._explicitSourceIds] : null
     this.pipeline = null
     this.graph = null
+    this._lifecycleGeneration = 0
     this._elapsed = 0
     this.needsSwap = true
   }
 
   async compile(dsl) {
-    await loadEffectsForDsl(dsl)
-    this.graph = compileGraph(dsl)
-    if (!this.sourceIds) this.sourceIds = NoisemakerPass.detectSourceIds(this.graph)
+    const generation = ++this._lifecycleGeneration
+    let graph
+    let pipeline
+    try {
+      await loadEffectsForDsl(dsl)
+      if (generation !== this._lifecycleGeneration) return null
+      graph = compileGraph(dsl)
+      pipeline = await createThreePipeline(graph, {
+        renderer: this.renderer,
+        width: this.width,
+        height: this.height,
+        presentToScreen: false,
+      })
+    } catch (error) {
+      if (generation !== this._lifecycleGeneration) return null
+      throw error
+    }
+    if (generation !== this._lifecycleGeneration) {
+      try {
+        pipeline.dispose()
+      } catch (error) {
+        console.warn('Failed to dispose a stale NoisemakerPass pipeline', error)
+      }
+      return null
+    }
     const previousPipeline = this.pipeline
-    const pipeline = await createThreePipeline(this.graph, {
-      renderer: this.renderer,
-      width: this.width,
-      height: this.height,
-      presentToScreen: false,
-    })
+    this.graph = graph
+    this.sourceIds = this._explicitSourceIds
+      ? [...this._explicitSourceIds]
+      : NoisemakerPass.detectSourceIds(graph)
     this.pipeline = pipeline
     if (previousPipeline && previousPipeline !== pipeline) {
       try {
@@ -103,6 +125,7 @@ export class NoisemakerPass {
   }
 
   dispose() {
+    this._lifecycleGeneration++
     const pipeline = this.pipeline
     this.pipeline = null
     pipeline?.dispose?.()

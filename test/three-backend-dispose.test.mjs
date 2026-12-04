@@ -25,6 +25,8 @@ function makeMockRenderer() {
   const deletedRenderbuffers = []
   const glTextures = []
   const deletedTextures = []
+  const glBuffers = []
+  const deletedBuffers = []
   const propsMap = new WeakMap()
 
   const gl = {
@@ -66,6 +68,22 @@ function makeMockRenderer() {
     texParameteri() {},
     pixelStorei() {},
     texImage2D() {},
+    ACTIVE_UNIFORM_BLOCKS: 0x8a36,
+    UNIFORM_BLOCK_DATA_SIZE: 0x8a40,
+    UNIFORM_BUFFER: 0x8a11,
+    DYNAMIC_DRAW: 0x88e8,
+    getProgramParameter(_p, pname) { return pname === 0x8a36 ? 1 : 0 },
+    getActiveUniformBlockName() { return 'NoiseUniforms' },
+    getActiveUniformBlockParameter() { return 64 },
+    createBuffer() {
+      const buf = { id: glBuffers.length + 1 }
+      glBuffers.push(buf)
+      return buf
+    },
+    deleteBuffer(buf) { deletedBuffers.push(buf) },
+    bindBuffer() {},
+    bufferData() {},
+    uniformBlockBinding() {},
   }
 
   const renderer = {
@@ -76,6 +94,10 @@ function makeMockRenderer() {
         return propsMap.get(obj)
       },
     },
+    compile(scene) {
+      const mat = scene?.children?.[0]?.material
+      if (mat) propsMap.set(mat, { currentProgram: { program: { id: 1 } } })
+    },
     resetState() {},
     getRenderTarget() { return null },
     setRenderTarget() {},
@@ -84,7 +106,7 @@ function makeMockRenderer() {
     render() {},
   }
 
-  return { renderer, gl, renderbuffers, deletedRenderbuffers, glTextures, deletedTextures }
+  return { renderer, gl, renderbuffers, deletedRenderbuffers, glTextures, deletedTextures, glBuffers, deletedBuffers }
 }
 
 // An owned render target + texture-info record, as createTexture would leave them.
@@ -309,4 +331,120 @@ test('setExternalTexture deletes the replaced uploadMeshData GL handle on global
   assert.equal(deletedTextures.length, 3)
   assert.equal(glTextures.length - deletedTextures.length, 0)
   assert.equal(callerDisposed, false)
+})
+
+test('compileProgram replacement releases the previous material and uniform buffers', async () => {
+  const { renderer, glBuffers, deletedBuffers } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+  const spec = { glsl: 'void main() {}\n', uniformLayout: { seed: { slot: 0, components: 'x' } } }
+  try {
+    await backend.compileProgram('replace', spec)
+    const first = backend.programs.get('replace')
+    backend.ensureUniformBlocks(first, first.material)
+    const firstBuffer = glBuffers.at(-1)
+    let disposed = 0
+    first.material.addEventListener('dispose', () => { disposed++ })
+
+    await backend.compileProgram('retained', spec)
+    const retained = backend.programs.get('retained')
+    backend.ensureUniformBlocks(retained, retained.material)
+    let retainedDisposed = false
+    retained.material.addEventListener('dispose', () => { retainedDisposed = true })
+
+    await backend.compileProgram('replace', spec)
+    assert.equal(disposed, 1, 'replacement must dispose the previous material')
+    assert.deepEqual(deletedBuffers, [firstBuffer], 'replacement must release only the previous UBO')
+    assert.equal(backend.programs.get('retained'), retained)
+    assert.equal(retainedDisposed, false)
+    assert.notEqual(backend.programs.get('replace'), first)
+    assert.ok(
+      first.uniformBlocks.every((block) => block?.buffer === null),
+      'replacement must release the previous uniform block buffers'
+    )
+  } finally {
+    backend.destroy()
+  }
+})
+
+test('compileProgram returns the stored record for rollback buffer cleanup', async () => {
+  const { renderer, glBuffers, deletedBuffers } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+  try {
+    const returned = await backend.compileProgram('candidate', {
+      glsl: 'void main() {}\n',
+      uniformLayout: { seed: { slot: 0, components: 'x' } },
+    })
+    const stored = backend.programs.get('candidate')
+    backend.ensureUniformBlocks(stored, stored.material)
+    let disposed = false
+    stored.material.addEventListener('dispose', () => { disposed = true })
+
+    assert.equal(returned, stored, 'rollback must receive the complete stored record')
+    backend.releaseProgram(returned)
+    assert.equal(disposed, true)
+    assert.deepEqual(deletedBuffers, glBuffers)
+    backend.releaseProgram(returned)
+    assert.deepEqual(deletedBuffers, glBuffers, 'repeated cleanup must not delete buffers twice')
+  } finally {
+    backend.destroy()
+  }
+})
+
+test('createTexture on an existing id releases replaced render target, mesh depth, externalGL, and dataTexture', () => {
+  const { renderer, renderbuffers, deletedRenderbuffers, deletedTextures } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+
+  // Replace owned render target + attached mesh-depth renderbuffer.
+  const rt1 = backend.createTexture('s', { width: 4, height: 4, format: 'rgba16f' })
+  let rt1Disposed = false
+  rt1.target.addEventListener('dispose', () => { rt1Disposed = true })
+  renderer.properties.get(rt1.target).__webglFramebuffer = {}
+  backend.ensureMeshDepth(rt1.target)
+  const rb = renderbuffers.at(-1)
+  backend.createTexture('s', { width: 8, height: 8, format: 'rgba16f' })
+  assert.ok(rt1Disposed, 'replaced render target was disposed')
+  assert.ok(deletedRenderbuffers.includes(rb), 'attached mesh-depth renderbuffer was deleted on overwrite')
+
+  // Replace backend-owned externalGL handle from updateTextureFromSource.
+  backend.updateTextureFromSource('ext', { width: 4, height: 4 })
+  const ownedHandle = backend.textures.get('ext').externalGL
+  backend.createTexture('ext', { width: 4, height: 4, format: 'rgba8' })
+  assert.ok(deletedTextures.includes(ownedHandle), 'replaced externalGL handle was deleted')
+
+  // Replace DataTexture from uploadDataTexture.
+  backend.uploadDataTexture('grid', new Float32Array(16), 2, 2)
+  let gridDisposed = false
+  backend.textures.get('grid').dataTexture.addEventListener('dispose', () => { gridDisposed = true })
+  backend.createTexture('grid', { width: 4, height: 4, format: 'rgba8' })
+  assert.ok(gridDisposed, 'replaced dataTexture was disposed')
+})
+
+test('uploadMeshData on an id previously occupied by uploadDataTexture disposes the replaced dataTexture and topDownTarget', () => {
+  const { renderer } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+
+  backend.uploadDataTexture('global_m_positions', new Float32Array(16), 2, 2)
+  let dataDisposed = false
+  backend.textures.get('global_m_positions').dataTexture.addEventListener('dispose', () => { dataDisposed = true })
+  const topDown = new THREE.WebGLRenderTarget(2, 2)
+  let topDownDisposed = false
+  topDown.addEventListener('dispose', () => { topDownDisposed = true })
+  backend.textures.get('global_m_positions').topDownTarget = topDown
+
+  backend.uploadMeshData('m', new Float32Array(16), new Float32Array(16), new Float32Array(16), 2, 2, 4)
+  assert.ok(dataDisposed, 'replaced dataTexture was disposed by _uploadMeshTexture')
+  assert.ok(topDownDisposed, 'replaced topDownTarget was disposed by _uploadMeshTexture')
+})
+
+test('createTexture overwriting a caller-owned setExternalTexture record does not dispose the caller texture', () => {
+  const { renderer } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+
+  const callerTex = new THREE.Texture()
+  let callerDisposed = false
+  callerTex.addEventListener('dispose', () => { callerDisposed = true })
+  backend.setExternalTexture('caller_tex', callerTex, 4, 4)
+
+  backend.createTexture('caller_tex', { width: 4, height: 4, format: 'rgba8' })
+  assert.ok(!callerDisposed, 'caller-owned external texture must not be disposed')
 })

@@ -140,7 +140,11 @@ export class NoisemakerCanvas {
     this._clearContextRecovery()
     if (!this._isContextLost) return
     console.log('[NoisemakerCanvas] WebGL context restored, rebuilding on a fresh canvas...')
-    await this._queueCompile(() => this._recoverAfterContextLoss())
+    try {
+      await this._queueCompile(() => this._recoverAfterContextLoss())
+    } catch (error) {
+      console.error('[NoisemakerCanvas] Failed to rebuild after context restore:', error)
+    }
   }
 
   /**
@@ -181,9 +185,10 @@ export class NoisemakerCanvas {
       // An explicit compile revives a disposed canvas and re-enables its
       // context-loss recovery.
       const wasDisposed = this._isDisposed
+      const previousRenderer = this.renderer
       this._isDisposed = false
       try {
-        if (wasDisposed && !this.canvas.getContext('webgl2')?.isContextLost()) {
+        if (wasDisposed && !this._isContextLost && !this.canvas.getContext('webgl2')?.isContextLost()) {
           // A disposed renderer cannot build again; the canvas's live context
           // can. A lost context is replaced on a fresh canvas in _compile.
           this.renderer = this._createRenderer(this.canvas)
@@ -195,6 +200,13 @@ export class NoisemakerCanvas {
         if (wasDisposed && !this.pipeline) {
           this._isDisposed = true
           this._clearContextRecovery()
+          if (generation === this._lifecycleGeneration && this.renderer && this.renderer !== previousRenderer) {
+            try {
+              this.renderer.dispose()
+            } catch (disposeError) {
+              console.warn('Failed to dispose renderer after failed NoisemakerCanvas revive', disposeError)
+            }
+          }
         }
         throw error
       }
@@ -205,6 +217,7 @@ export class NoisemakerCanvas {
     // A dispose() during any of the awaits below makes this compile stale:
     // its result belongs to a disposed canvas and must not attach.
     const generation = this._lifecycleGeneration
+    const previousDsl = this._currentDsl
     this._currentDsl = dsl
     const recovering = this._isContextLost
     let graph
@@ -228,6 +241,7 @@ export class NoisemakerCanvas {
       // An error from a build the canvas was disposed during is the disposed
       // canvas's, not the caller's.
       if (generation !== this._lifecycleGeneration) return null
+      if (this._currentDsl === dsl) this._currentDsl = previousDsl
       throw error
     }
     if (generation !== this._lifecycleGeneration) {
@@ -240,6 +254,7 @@ export class NoisemakerCanvas {
     }
     const previousPipeline = this.pipeline
     this.pipeline = pipeline
+    this._frameCount = 0
     if (previousPipeline && previousPipeline !== pipeline) {
       try {
         previousPipeline.dispose()
