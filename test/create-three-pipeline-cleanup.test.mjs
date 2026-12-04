@@ -120,7 +120,9 @@ test('createThreePipeline disposes constructor geometry when backend.init throws
 test('createThreePipeline preserves the original init error if cleanup throws', async () => {
   const originalInit = Pipeline.prototype.init
   const originalDispose = Pipeline.prototype.dispose
+  const originalDestroy = ThreeBackend.prototype.destroy
   let disposeAttempts = 0
+  let destroyCalls = 0
 
   Pipeline.prototype.init = async function () {
     throw new Error('primary init failure')
@@ -129,6 +131,10 @@ test('createThreePipeline preserves the original init error if cleanup throws', 
     disposeAttempts++
     throw new Error('secondary dispose failure')
   }
+  ThreeBackend.prototype.destroy = function (...args) {
+    destroyCalls++
+    return originalDestroy.apply(this, args)
+  }
 
   try {
     await assert.rejects(
@@ -136,8 +142,10 @@ test('createThreePipeline preserves the original init error if cleanup throws', 
       /primary init failure/,
     )
     assert.equal(disposeAttempts, 1)
+    assert.equal(destroyCalls, 1, 'the backend must still be destroyed when pipeline.dispose throws')
   } finally {
     Pipeline.prototype.init = originalInit
     Pipeline.prototype.dispose = originalDispose
+    ThreeBackend.prototype.destroy = originalDestroy
   }
 })

@@ -17,11 +17,25 @@ export async function createThreePipeline(graph, { renderer, width = 800, height
     await pipeline.init(width, height)
     return pipeline
   } catch (error) {
+    let pipelineDisposed = false
     try {
-      if (typeof pipeline?.dispose === 'function') pipeline.dispose()
-      else backend.destroy()
+      if (typeof pipeline?.dispose === 'function') {
+        pipeline.dispose()
+        pipelineDisposed = true
+      }
     } catch (disposeError) {
-      console.warn('Failed to dispose ThreeBackend after pipeline.init failure', disposeError)
+      console.warn('Failed to dispose the pipeline after pipeline.init failure', disposeError)
+    }
+    // A completed pipeline dispose already tears the backend down; otherwise
+    // (dispose absent or throwing) the backend still owns constructor-allocated
+    // resources (geometry, present and media materials, default texture) and
+    // must be destroyed here.
+    if (!pipelineDisposed) {
+      try {
+        backend.destroy()
+      } catch (destroyError) {
+        console.warn('Failed to destroy ThreeBackend after pipeline.init failure', destroyError)
+      }
     }
     throw error
   }
