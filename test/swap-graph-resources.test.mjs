@@ -206,6 +206,12 @@ function assertAllReleased(live, doubleDeletes, context) {
   }
 }
 
+function assertNoLeaks(live, context) {
+  for (const [kind, set] of Object.entries(live)) {
+    assert.equal(set.size, 0, `${context}: leaked ${kind}`)
+  }
+}
+
 const TEX_SPEC = { width: 8, height: 8, format: 'rgba16f' }
 
 const GRAPH_A = {
@@ -459,4 +465,106 @@ test('a repeatable late init-hook failure cannot abort the rollback cleanup', { 
 
   backend.destroy()
   assertAllReleased(live, doubleDeletes, 'hook-failure refusal + destroy')
+})
+
+const POOLED_A = {
+  passes: [
+    { id: 'a0', program: 'prog_a', inputs: { src: 'global_gA' }, outputs: { color: 'texA' } },
+    { id: 'a1', program: 'prog_b', inputs: { src: 'texA' }, outputs: { color: 'texB' } },
+    { id: 'a2', program: 'prog_c', inputs: { src: 'texB' }, outputs: { color: 'o0' } }
+  ],
+  programs: new Map([['prog_a', VALID_SPEC], ['prog_b', VALID_SPEC], ['prog_c', VALID_SPEC]]),
+  textures: new Map([
+    ['texA', TEX_SPEC],
+    ['texB', TEX_SPEC],
+    ['global_gA', { ...TEX_SPEC }]
+  ])
+}
+
+const POOLED_B = {
+  passes: POOLED_A.passes,
+  programs: POOLED_A.programs,
+  textures: new Map([
+    ['texA', TEX_SPEC],
+    ['texB', { width: 16, height: 16, format: 'rgba16f' }],
+    ['global_gA', { ...TEX_SPEC }]
+  ])
+}
+
+function installPooled(pipeline) {
+  const backend = pipeline.backend
+  const shared = backend.textures.get('texA')
+  const existing = backend.textures.get('texB')
+  if (existing && existing !== shared) backend.destroyTexture('texB')
+  backend.textures.set('texB', shared)
+  pipeline.texturePooling = true
+  pipeline._textureAliases = new Map([['texA', 'texA'], ['texB', 'texA']])
+  return shared
+}
+
+test('a swap that regroups pooled texture aliases reclaims the shared record', { skip }, async () => {
+  const { gl, live, doubleDeletes } = createTrackingGL({ activeUniformBlocks: 1 })
+  const backend = new WebGL2Backend(gl, null)
+  await backend.init()
+
+  const pipeline = new Pipeline(POOLED_A, backend)
+  pipeline.width = 8
+  pipeline.height = 8
+  assert.ok(swapGraph(pipeline, POOLED_A), 'first install must succeed')
+  await pipeline.compilePrograms(POOLED_A)
+  const shared = installPooled(pipeline)
+  assert.equal(backend.textures.get('texB'), shared, 'precondition: both ids share one record')
+
+  await pipeline.compilePrograms(POOLED_B)
+  assert.ok(swapGraph(pipeline, POOLED_B), 'the swap must succeed')
+  assert.equal(pipeline.graph, POOLED_B, 'the candidate graph must be installed')
+  assert.notEqual(backend.textures.get('texA'), backend.textures.get('texB'),
+    'the regrouped pool must serve the split textures with distinct records')
+  assert.equal(backend.textures.get('texA').width, 8, 'the regrouped storage is reallocated at its size')
+  assert.equal(backend.textures.get('texB').width, 16, 'the regrouped member is allocated at its own size')
+  assert.ok(pipeline.surfaces.get('gA'), 'the shared surface must survive the regroup')
+
+  backend.destroy()
+  assertNoLeaks(live, 'pooled-alias regroup + destroy')
+  assert.equal(doubleDeletes.length, 1,
+    'the pinned upstream destroyParked re-deletes the shared pooled record once')
+})
+
+test('a swap refused mid-rebuild hands pooled aliased records back intact', { skip }, async () => {
+  const { gl, live, doubleDeletes } = createTrackingGL({ activeUniformBlocks: 1 })
+  const backend = new WebGL2Backend(gl, null)
+  await backend.init()
+
+  const pipeline = new Pipeline(POOLED_A, backend)
+  pipeline.width = 8
+  pipeline.height = 8
+  assert.ok(swapGraph(pipeline, POOLED_A), 'first install must succeed')
+  await pipeline.compilePrograms(POOLED_A)
+  const shared = installPooled(pipeline)
+
+  const realPrune = pipeline.pruneUnreferencedPrograms.bind(pipeline)
+  let refuse = true
+  pipeline.pruneUnreferencedPrograms = (graph) => {
+    if (refuse) {
+      refuse = false
+      throw { code: 'ERR_SWAP_REFUSED' }
+    }
+    realPrune(graph)
+  }
+
+  await pipeline.compilePrograms(POOLED_B)
+  assert.equal(swapGraph(pipeline, POOLED_B), false, 'the swap must refuse')
+
+  assert.equal(pipeline.graph, POOLED_A, 'the accepted graph must stay installed')
+  assert.equal(backend.textures.get('texA'), shared, 'the accepted shared record must be handed back')
+  assert.equal(backend.textures.get('texB'), shared, 'the pooled member must resolve to the same record again')
+  assert.equal(backend.textures.get('texA').width, 8, 'the accepted record keeps its size')
+  assert.ok(Array.from(backend.textures.keys()).every(id => !id.startsWith('__swapped_out_')),
+    'no parked key may survive the refusal')
+  assert.ok(pipeline.surfaces.get('gA'), 'the accepted surface entry must survive')
+  assert.equal(doubleDeletes.length, 0, 'no GL double-deletes on a pooled-alias refusal')
+
+  backend.textures.delete('texB')
+  backend.destroy()
+  assertAllReleased(live, doubleDeletes, 'pooled-alias refusal + destroy')
 })
