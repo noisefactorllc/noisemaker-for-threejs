@@ -35,6 +35,10 @@ test('Portable registration preserves the Effect lifecycle and definition fields
   })
   const effect = await registerPortableEffect(core, raw)
   assert.ok(core.Effect && effect.instance instanceof core.Effect)
+  assert.equal(effect.instance.onInit(), undefined)
+  assert.deepEqual(effect.instance.onUpdate({ time: 0 }), {})
+  assert.equal(await effect.instance.asyncInit({}), undefined)
+  assert.equal(effect.instance.onDestroy(), undefined)
   assert.equal(core.getEffect('user.portableContract'), effect.instance)
   assert.equal(core.getEffect('user/portableContract'), effect.instance)
   assert.equal(core.getEffect('portableContract'), undefined, 'bare lookup stays unclaimed')
@@ -106,7 +110,46 @@ test('Invalid Portable packages fail before registration and leave a valid name 
   assert.ok(core.getEffect('user.portableInvalid') instanceof core.Effect)
 })
 
-test('Portable names that search user cannot call are rejected', { skip }, async () => {
+test('Portable registration rejects non-function hook values without reserving the name', { skip }, async () => {
+  const values = ['not-a-function', null, false, true, 0, 1, '', [], {}]
+  for (const [hookIndex, hook] of ['onInit', 'onUpdate', 'onDestroy', 'asyncInit'].entries()) {
+    for (const [valueIndex, value] of values.entries()) {
+      const func = `portableInvalidHook${hookIndex}Value${valueIndex}`
+      await assert.rejects(
+        () => registerPortableEffect(core, definition(func, { [hook]: value })),
+        new RegExp(`Portable effect: ${hook} must be a function`)
+      )
+      for (const name of [func, `user.${func}`, `user/${func}`]) {
+        assert.equal(core.getEffect(name), undefined, `${hook}: ${typeof value}`)
+      }
+      const accepted = await registerPortableEffect(core, definition(func))
+      assert.equal(core.getEffect(`user.${func}`), accepted.instance)
+    }
+  }
+})
+
+test('Portable registration preserves function hook receivers, arguments and results', { skip }, async () => {
+  const calls = []
+  const updateContext = { time: 0.5 }
+  const asyncContext = { width: 8, height: 8 }
+  const uniforms = { level: 0.75 }
+  const asyncResult = { ready: true }
+  const effect = await registerPortableEffect(core, definition('portableFunctionHooks', {
+    onInit () { calls.push(['init', this]) },
+    onUpdate (context) { calls.push(['update', this, context]); return uniforms },
+    onDestroy () { calls.push(['destroy', this]) },
+    async asyncInit (context) { calls.push(['async', this, context]); return asyncResult },
+  }))
+  const instance = effect.instance
+  assert.equal(instance.onInit(), undefined)
+  assert.equal(instance.onUpdate(updateContext), uniforms)
+  assert.equal(await instance.asyncInit(asyncContext), asyncResult)
+  assert.equal(instance.onDestroy(), undefined)
+  assert.deepEqual(calls, [['init', instance], ['update', instance, updateContext],
+    ['async', instance, asyncContext], ['destroy', instance]])
+})
+
+test('Portable func names that search user cannot call are rejected', { skip }, async () => {
   // A surface reference (`o1`) reads as an OUTPUT_REF, not a call; a reserved parser-call
   // name (`osc`) transforms into another node (upstream GAP-012: reserved func rejection).
   // Trailing-identifier prefixes (`o1x`, `vol2d`) lex as a reference token plus junk, so the

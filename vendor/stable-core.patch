@@ -1118,8 +1118,7 @@
 @@ -145,6 +145,27 @@
          }
      }
--
-+
+ 
 +    // A pass that writes only through storageTextures has no outputs, so
 +    // its targets that no effect declares (such as the node's own output
 +    // when the chain continues past it) are allocated here, with storage usage.
@@ -1143,8 +1142,7 @@
 +
      return textures
  }
--
-+
+ 
 @@ -209,7 +230,7 @@
   */
  export function compileGraphFor(pipeline, newSource, options = {}) {
@@ -1154,6 +1152,174 @@
              width: pipeline.width,
              height: pipeline.height,
              shaderOverrides: options.shaderOverrides
+@@ -228,6 +249,98 @@
+  * @returns {boolean} False when the pipeline could not take the graph
+  */
+ export function swapGraph(pipeline, newGraph) {
++    // Snapshot what the current graph owns before anything is rebuilt. After
++    // the swap succeeds, resources inside this set that the new graph does not
++    // also own are destroyed; a refused swap gives them back untouched.
++    const previousTextureIds = typeof pipeline.collectGraphTextureIds === 'function'
++        ? pipeline.collectGraphTextureIds()
++        : null
++    const previousGraph = pipeline.graph
++    const backend = pipeline.backend
++    const backendTextures = backend?.textures
++    const textureIdsBefore = backendTextures instanceof Map
++        ? new Set(backendTextures.keys())
++        : null
++
++    // While the candidate rebuilds, the accepted graph's textures must not
++    // die: a refusal has to hand back the accepted handles and their contents,
++    // not freshly allocated empty stand-ins. Patch the backend's texture
++    // destruction so a destroy of an accepted id parks the record and its
++    // framebuffers aside instead. The parked keys never contain the original
++    // id, so the destroy-time MRT scan cannot reach them.
++    const parked = backendTextures instanceof Map && previousTextureIds instanceof Set
++        ? new Map()
++        : null
++    const fbos = parked && backend.fbos instanceof Map ? backend.fbos : null
++    const realDestroyTexture = parked ? backend.destroyTexture.bind(backend) : null
++    let parkSeq = 0
++    if (parked) {
++        backend.destroyTexture = (texId) => {
++            if (!previousTextureIds.has(texId) || parked.has(texId)) {
++                return realDestroyTexture(texId)
++            }
++            const record = backendTextures.get(texId)
++            if (!record) return realDestroyTexture(texId)
++            const textureKey = `__swapped_out_${parkSeq++}`
++            const fboKeys = new Map()
++            if (fbos) {
++                if (fbos.has(texId)) fboKeys.set(texId, `__swapped_out_${parkSeq++}`)
++                for (const fboId of Array.from(fbos.keys())) {
++                    if (fboId !== texId && fboId.startsWith('mrt_') && fboId.includes(texId)) {
++                        fboKeys.set(fboId, `__swapped_out_${parkSeq++}`)
++                    }
++                }
++                for (const [originalKey, parkedKey] of fboKeys) {
++                    fbos.set(parkedKey, fbos.get(originalKey))
++                    fbos.delete(originalKey)
++                }
++            }
++            backendTextures.set(textureKey, record)
++            backendTextures.delete(texId)
++            parked.set(texId, { record, textureKey, fboKeys })
++        }
++    }
++    const restoreParked = () => {
++        if (!parked) return
++        for (const [texId, entry] of parked) {
++            const current = backendTextures.get(texId)
++            if (current && current !== entry.record) {
++                // The candidate replaced the accepted texture: destroy its
++                // replacement (and its framebuffers) before handing back.
++                realDestroyTexture(texId)
++            }
++            backendTextures.set(texId, entry.record)
++            backendTextures.delete(entry.textureKey)
++            for (const [originalKey, parkedKey] of entry.fboKeys) {
++                const fbo = fbos.get(parkedKey)
++                fbos.delete(parkedKey)
++                if (fbo !== undefined) fbos.set(originalKey, fbo)
++            }
++        }
++        parked.clear()
++    }
++    const destroyParked = () => {
++        if (!parked) return
++        const parkedKeys = new Set()
++        for (const entry of parked.values()) parkedKeys.add(entry.textureKey)
++        for (const entry of parked.values()) {
++            // A pooled alias may keep the parked record alive under another
++            // id; only retire storage nothing live references any more. The
++            // scan skips the parked keys themselves.
++            let live = false
++            for (const [otherKey, other] of backendTextures) {
++                if (other === entry.record && !parkedKeys.has(otherKey)) {
++                    live = true
++                    break
++                }
++            }
++            if (live) backendTextures.delete(entry.textureKey)
++            else realDestroyTexture(entry.textureKey)
++            for (const parkedKey of entry.fboKeys.values()) realDestroyTexture(parkedKey)
++        }
++        parked.clear()
++    }
++
+     try {
+         // Swap graph on pipeline
+         pipeline.graph = newGraph
+@@ -251,9 +364,68 @@
+         // production lifecycle hooks; skip them instead of failing recompile.
+         pipeline.initLifecycleEffects?.()
+ 
++        // The candidate phase is over: accepted resources stop being parked,
++        // then the swap's own reclamation runs.
++        if (parked) backend.destroyTexture = realDestroyTexture
++
++        // Release programs no pass of the new graph renders with.
++        pipeline.pruneUnreferencedPrograms?.(newGraph)
++        // The parked records are dead on a successful swap; retire them, then
++        // reclaim anything else the swapped-out graph owned that the new graph
++        // does not (stale dynamic surfaces above all).
++        destroyParked()
++        pipeline.pruneReplacedResources?.(previousTextureIds)
++
+         return true
+     } catch (error) {
++        // A refused swap leaves the previously accepted graph installed: the
++        // candidate must not become current on failure.
++        pipeline.graph = previousGraph
++        if (parked) backend.destroyTexture = realDestroyTexture
++        // Phase 1 is deterministic resource work only: hand the accepted
++        // records back, re-seat anything the candidate already reshaped, and
++        // reclaim what the candidate allocated. No effect hook runs here, so
++        // a repeatable late hook failure cannot abort the cleanup.
++        try {
++            restoreParked()
++            pipeline.createSurfaces()
++            pipeline.recreateTextures(pipeline.collectDefaultUniforms())
++            const addedTextureIds = backendTextures instanceof Map && textureIdsBefore
++                ? new Set(Array.from(backendTextures.keys())
++                    .filter((texId) => !textureIdsBefore.has(texId)))
++                : null
++            pipeline.pruneReplacedResources?.(
++                addedTextureIds && addedTextureIds.size > 0 ? addedTextureIds : null)
++            pipeline.pruneUnreferencedPrograms?.(previousGraph)
++        } catch (rollbackError) {
++            console.error('Recompilation rollback failed:', formatError(rollbackError))
++        }
++        // Phase 2 re-runs the effect hooks for the restored graph. They run
++        // after the cleanup and in their own guard: a hook failure reports but
++        // never undoes the restored resources.
++        try {
++            pipeline.initAsyncEffects?.()
++            pipeline.initLifecycleEffects?.()
++        } catch (hookError) {
++            console.error('Recompilation rollback hooks failed:', formatError(hookError))
++        }
+         console.error('Recompilation failed:', formatError(error))
+         return false
++    } finally {
++        if (parked && backend.destroyTexture !== realDestroyTexture) {
++            backend.destroyTexture = realDestroyTexture
++        }
++        // A success-path return leaves nothing parked; a failure that died
++        // before the restore leaves the parked keys unreachable by the graph,
++        // so drop the map entries rather than leak them in place.
++        if (parked && parked.size > 0) {
++            for (const entry of parked.values()) backendTextures.delete(entry.textureKey)
++            if (fbos) {
++                for (const entry of parked.values()) {
++                    for (const parkedKey of entry.fboKeys.values()) fbos.delete(parkedKey)
++                }
++            }
++            parked.clear()
++        }
+     }
+ }
 --- a/shaders/src/runtime/pipeline.js
 +++ b/shaders/src/runtime/pipeline.js
 @@ -318,7 +318,7 @@
@@ -1208,15 +1374,27 @@
  export class Pipeline {
      constructor(graph, backend, options = {}) {
          this.graph = graph
-@@ -576,6 +594,7 @@
+@@ -576,7 +594,11 @@
          this._warnedDimensionFallbacks = new Set()
          this.frameIndex = 0
          this.lastTime = 0
 +        this._hasTimeReference = false
          this.surfaces = new Map()        // Global surfaces (o0-o7)
++        // Surface names the current graph declares; pruneReplacedResources()
++        // drops every other dynamic surface after a graph swap.
++        this._activeSurfaceNames = null
          this._mipTargets = []            // Texture ids whose mip chains regenerate each frame
          this.globalUniforms = {}
-@@ -721,8 +740,17 @@
+         this.width = 0
+@@ -620,6 +642,7 @@
+         // Track effect instances for asyncInit lifecycle
+         this._asyncRenders = new Map()  // nodeId → cancel function
+         this._asyncInitPromises = new Map()  // nodeId → in-flight asyncInit promise
++        this._pendingAsyncUploads = new Map()  // texId → { nodeId, canvas, generation }
+ 
+         // Production lifecycle hooks: effects in the current graph
+         // that carry onInit/onUpdate/onDestroy, keyed by effectKey. Rebuilt
+@@ -721,8 +744,17 @@
          if (!graph || !graph.passes) return
  
          this.isCompiling = true
@@ -1235,7 +1413,7 @@
  
          try {
              const compiled = new Set()
-@@ -740,13 +768,22 @@
+@@ -740,13 +772,22 @@
                      }
                  }
  
@@ -1259,16 +1437,125 @@
              this.isCompiling = false
          }
      }
-@@ -912,8 +949,30 @@
+@@ -785,6 +826,100 @@
+     }
+ 
+     /**
++     * Backend texture ids the current graph layout owns: graph texture ids
++     * and the surface textures of every entry in this.surfaces. Pooling
++     * members alias ids that are themselves graph texture ids, so alias
++     * targets need no separate collection.
++     * @returns {Set<string>} Texture ids owned by the current graph
++     */
++    collectGraphTextureIds() {
++        const ids = new Set()
++        if (this.graph?.textures instanceof Map) {
++            for (const texId of this.graph.textures.keys()) ids.add(texId)
++        }
++        for (const surface of this.surfaces.values()) {
++            for (const texId of [surface.read, surface.write, surface.positions,
++                surface.normals, surface.uvs]) {
++                if (typeof texId === 'string') ids.add(texId)
++            }
++        }
++        return ids
++    }
++
++    /**
++     * Reclaim GPU resources the previous graph owned and the current one does
++     * not. Called by swapGraph() after every allocation step of a successful
++     * swap, so a refused swap never destroys anything.
++     *
++     * Only ids in `previousTextureIds` are candidates, and a texture whose
++     * backend record is shared with a live id (pooled-alias leftovers from the
++     * previous plan) drops its map entry instead of the shared storage.
++     * Runtime-managed textures — the MIDI grid, media uploads, scene render
++     * targets — are absent from both sets and are never touched.
++     * @param {Set<string>} previousTextureIds - collectGraphTextureIds() of the swapped-out graph
++     */
++    pruneReplacedResources(previousTextureIds) {
++        const backend = this.backend
++        if (!backend) return
++
++        // Dynamic surfaces the swapped-out graph declared. The base surfaces
++        // (o0-o7, geo0-7, vol0-7) are declared by every graph and mesh
++        // surfaces are pipeline fixtures, so only per-graph globals go stale.
++        // Their textures die through the id diff below.
++        if (this._activeSurfaceNames instanceof Set) {
++            for (const name of Array.from(this.surfaces.keys())) {
++                if (this._activeSurfaceNames.has(name) || /^mesh[0-7]$/.test(name)) continue
++                this.surfaces.delete(name)
++            }
++        }
++
++        if (!(previousTextureIds instanceof Set) || previousTextureIds.size === 0) return
++        const textures = backend.textures
++        if (!(textures instanceof Map)) return
++        const active = this.collectGraphTextureIds()
++        const activeRecords = new Set()
++        for (const texId of active) {
++            const record = textures.get(texId)
++            if (record) activeRecords.add(record)
++        }
++        const destroyedRecords = new Set()
++        for (const texId of previousTextureIds) {
++            if (active.has(texId) || !textures.has(texId)) continue
++            const record = textures.get(texId)
++            if (activeRecords.has(record) || destroyedRecords.has(record)) {
++                // A live or already-destroyed shared record: drop only this
++                // id's alias entry.
++                textures.delete(texId)
++                continue
++            }
++            destroyedRecords.add(record)
++            backend.destroyTexture(texId)
++        }
++    }
++
++    /**
++     * Release compiled programs no pass of `graph` renders with. Scene
++     * runtime programs (the scene_ G-buffer, lighting and post ids
++     * SceneRenderer compiles outside the pass list) are fixed runtime
++     * globals and survive graph swaps on a shared backend.
++     * @param {object} graph - The graph that just became current
++     */
++    pruneUnreferencedPrograms(graph) {
++        const backend = this.backend
++        const programs = backend?.programs
++        if (!(programs instanceof Map)) return
++        const referenced = new Set()
++        for (const pass of graph?.passes ?? []) {
++            if (typeof pass?.program === 'string') referenced.add(pass.program)
++        }
++        for (const [id, program] of Array.from(programs)) {
++            if (referenced.has(id) || id.startsWith('scene_')) continue
++            backend.releaseProgram?.(program)
++            programs.delete(id)
++        }
++    }
++
++    /**
+      * Resize the pipeline
+      * @param {number} width - Width in pixels
+      * @param {number} height - Height in pixels
+@@ -894,6 +1029,7 @@
+         // rendered with effect defaults while the UI reports the real value.
+         for (const cancel of this._asyncRenders.values()) cancel()
+         this._asyncRenders.clear()
++        this._pendingAsyncUploads.clear()
+         if (this._asyncDebounceTimers) {
+             for (const timer of this._asyncDebounceTimers.values()) clearTimeout(timer)
+             this._asyncDebounceTimers.clear()
+@@ -912,11 +1048,33 @@
              // Check if effect has a real asyncInit (not the base class no-op)
              if (!effectDef._configAsyncInit && effectDef.asyncInit === Effect.prototype.asyncInit) continue
  
 -            this._startAsyncInit(pass.nodeId, effectDef)
 +            this._startAsyncInit(pass.nodeId, effectDef, { params: this._compiledAsyncParams(pass, effectDef) })
-+        }
-+    }
-+
-+    /**
+         }
+     }
+ 
+     /**
 +     * Compiled per-node params for one asyncInit node. pass.uniforms holds
 +     * the node's DSL arguments and globals defaults at compile time, keyed
 +     * by uniform name; map them to param names over the host's
@@ -1286,12 +1573,106 @@
 +            const uniform = spec.uniform || paramName
 +            const value = pass.uniforms?.[uniform] ?? spec.default
 +            if (value !== undefined) params[paramName] = value
-         }
++        }
 +        return params
++    }
++
++    /**
+      * Check if an async effect needs regen based on step-specific param changes.
+      * Called by ProgramState._applyToPipeline with the step's own values.
+      * Only regens the specific node — never touches other effects.
+@@ -979,6 +1137,30 @@
+         }
      }
  
-     /**
-@@ -1678,12 +1737,15 @@
++    _clearPendingAsyncUploads(nodeId, generation = null) {
++        if (!this._pendingAsyncUploads?.size) return
++        for (const [texId, pending] of this._pendingAsyncUploads.entries()) {
++            if (pending.nodeId !== nodeId) continue
++            if (generation !== null && pending.generation !== generation) continue
++            this._pendingAsyncUploads.delete(texId)
++        }
++    }
++
++    _flushPendingAsyncUploads(nodeId = null, generation = null) {
++        if (!this._pendingAsyncUploads?.size || this._disposed || !this.backend) return
++        for (const [texId, pending] of Array.from(this._pendingAsyncUploads.entries())) {
++            if (nodeId !== null && pending.nodeId !== nodeId) continue
++            if (generation !== null && pending.generation !== generation) continue
++            this._pendingAsyncUploads.delete(texId)
++            const canvas = pending.canvas
++            // An overlay canvas is the effect's own 2D canvas: its
++            // context tells WebGPU to upload a willReadFrequently overlay
++            // with the bytes WebGL2 uploads. Other sources (an
++            // ImageBitmap) have no context to pass.
++            this.backend.updateTextureFromSource(texId, canvas, { flipY: true, context2d: canvas.getContext?.('2d') })
++        }
++    }
++
+     _startAsyncInit(nodeId, effectDef, { debounce = false, params = null } = {}) {
+         if (debounce) {
+             // Debounce: wait for slider to settle before regenerating
+@@ -997,7 +1179,11 @@
+         if (prevCancel) prevCancel()
+ 
+         let cancelled = false
+-        this._asyncRenders.set(nodeId, () => { cancelled = true })
++        const generation = {}
++        this._asyncRenders.set(nodeId, () => {
++            cancelled = true
++            this._clearPendingAsyncUploads(nodeId, generation)
++        })
+ 
+         // An automated param (oscillator, MIDI, audio) is a config object, not
+         // a number; an overlay drawn once cannot follow it, so it is drawn at
+@@ -1020,14 +1206,13 @@
+ 
+         const context = {
+             updateTexture: (texName, canvas) => {
+-                if (cancelled) return
+-                // Map effect-local texture name to graph-scoped name
++                if (cancelled || !canvas) return
++                // Map effect-local texture name to graph-scoped name.
++                // Coalesce progressive uploads until the next rendered frame or
++                // asyncInit completion so paused or headless hosts never queue
++                // thousands of unconsumed full-resolution GPU uploads.
+                 const texId = `${nodeId}_${texName}`
+-                // An overlay canvas is the effect's own 2D canvas: its
+-                // context tells WebGPU to upload a willReadFrequently overlay
+-                // with the bytes WebGL2 uploads. Other sources (an
+-                // ImageBitmap) have no context to pass.
+-                this.backend.updateTextureFromSource(texId, canvas, { flipY: true, context2d: canvas.getContext?.('2d') })
++                this._pendingAsyncUploads.set(texId, { nodeId, canvas, generation })
+             },
+             width: this.width,
+             height: this.height,
+@@ -1036,10 +1221,14 @@
+         }
+ 
+         const run = Promise.resolve(effectDef.asyncInit(context))
++            .then(() => {
++                if (!cancelled) this._flushPendingAsyncUploads(nodeId, generation)
++            })
+             .catch(err => {
+                 console.error(`[Pipeline] asyncInit error for ${nodeId}:`, err)
+             })
+             .finally(() => {
++                this._clearPendingAsyncUploads(nodeId, generation)
+                 if (this._asyncInitPromises.get(nodeId) === run) this._asyncInitPromises.delete(nodeId)
+             })
+         this._asyncInitPromises.set(nodeId, run)
+@@ -1418,6 +1607,10 @@
+         this._feedbackSurfaces = new Set(
+             [...readBeforeWriteSurfaces].filter(name => writtenSurfaces.has(name)))
+ 
++        // The surface set this graph declares. swapGraph() prunes every other
++        // dynamic surface — and its textures — once the swap has succeeded.
++        this._activeSurfaceNames = surfaceNames
++
+         // Check if any pass references midiNoteGrid texture
+         this._needsMidiNoteGrid = false
+         if (this.graph && this.graph.passes) {
+@@ -1678,12 +1871,15 @@
                  const storageId = this._textureAliases.get(texId)
                  if (storageId && storageId !== texId) continue
  
@@ -1309,7 +1690,7 @@
                      // For 3D textures, also check depth
                      if (!spec.is3D || existingTex.depth === this.resolveDimension(spec.depth, width, uniforms)) {
                          continue  // No change needed
-@@ -1715,6 +1777,21 @@
+@@ -1715,6 +1911,21 @@
      }
  
      /**
@@ -1331,7 +1712,7 @@
       * Build the pooling plan consumed from the analyzer's physical allocation
       * map (graph.allocations, produced by allocateResources()). Returns a Map
       * of virtualId -> storageId for every poolable texture; members of a
-@@ -1949,7 +2026,8 @@
+@@ -1949,7 +2160,8 @@
  
      /**
       * Render the current graph once per cube face into 6 face pixel buffers.
@@ -1341,7 +1722,7 @@
       *
       * The returned array is reused and its entries overwritten on every call;
       * copy the faces (or their `data`) if you need to retain them across calls.
-@@ -1957,38 +2035,46 @@
+@@ -1957,38 +2169,46 @@
       * graph ends in (renderCubemap3d / renderCubemapSurface) — not a parameter here.
       * yieldBetweenFaces awaits an animation frame before each face render so a
       * host render loop keeps painting during large (e.g. 1024px) captures.
@@ -1412,7 +1793,7 @@
          return this._cubeFaces
      }
  
-@@ -2011,7 +2097,10 @@
+@@ -2011,7 +2231,10 @@
          }
  
          // Clamp volumeSize so the 3D volume atlas (volumeSize × volumeSize²)
@@ -1424,7 +1805,7 @@
          if (this.isVolumeSizeUniform(name) && typeof value === 'number') {
              value = this.clampVolumeSize(value)
          }
-@@ -2199,9 +2288,9 @@
+@@ -2199,9 +2422,9 @@
       * @param {number} screenSize - Screen dimension for relative specs
       * @param {object} [uniforms] - Current uniform values for param references
       */
@@ -1436,7 +1817,7 @@
          }
  
          // 'input' and 'resolution' are validator-accepted dimension keywords
-@@ -2214,7 +2303,7 @@
+@@ -2214,7 +2437,7 @@
  
          if (typeof spec === 'string' && spec.endsWith('%')) {
              const percent = parseFloat(spec)
@@ -1445,7 +1826,7 @@
          }
  
          if (typeof spec === 'object') {
-@@ -2260,7 +2349,7 @@
+@@ -2260,7 +2483,7 @@
                      }
                  }
  
@@ -1454,7 +1835,7 @@
              }
  
              // Handle screen-divide spec: { screenDivide: 'zoom' }
-@@ -2268,7 +2357,7 @@
+@@ -2268,7 +2491,7 @@
              if (spec.screenDivide !== undefined) {
                  let divisor = uniforms[spec.screenDivide] ?? spec.default ?? 1
                  if (!Number.isFinite(Number(divisor))) divisor = spec.default ?? 1
@@ -1463,7 +1844,7 @@
              }
  
              // Handle scale-based spec
-@@ -2282,7 +2371,7 @@
+@@ -2282,7 +2505,7 @@
                          computed = Math.min(spec.clamp.max, computed)
                      }
                  }
@@ -1472,7 +1853,7 @@
              }
          }
  
-@@ -2324,6 +2413,7 @@
+@@ -2324,6 +2547,7 @@
       */
      syncTime(time) {
          this.lastTime = time
@@ -1480,7 +1861,7 @@
      }
  
      /**
-@@ -2339,14 +2429,10 @@
+@@ -2339,14 +2563,10 @@
              return
          }
  
@@ -1499,7 +1880,155 @@
  
          // Update global uniforms
          this.updateGlobalUniforms(time, deltaTime)
-@@ -2731,8 +2817,8 @@
+@@ -2369,77 +2589,87 @@
+ 
+         // Track passes executed this frame
+         let passCount = 0
++        let frameEnded = false
+ 
+-        // Execute passes
+-        if (this.graph && this.graph.passes) {
+-            try {
+-                for (let i = 0; i < this.graph.passes.length; i++) {
+-                    const originalPass = this.graph.passes[i]
+-                    // Resolve authored viewport specs before the
+-                    // oscillator proxy is built so the proxy can carry the
+-                    // cached resolved box; re-resolve after uniform
+-                    // resolution so param-driven viewports track the
+-                    // frame's uniform values.
+-                    if (originalPass.viewport !== undefined) {
+-                        this.resolvePassViewport(originalPass)
+-                    }
+-                    let pass = this.resolvePassUniforms(originalPass, time)
+-                    if (originalPass.viewport !== undefined) {
+-                        this.resolvePassViewport(pass, originalPass)
+-                    }
+-                    // Bind onUpdate-returned uniforms. Fallback
+-                    // semantics: a returned uniform binds only when the pass
+-                    // does not already resolve that key, so authored and
+-                    // step-provided values keep priority. Rare: only effects
+-                    // with an onUpdate hook that returned uniforms contribute.
+-                    if (this._hasRuntimeUniforms && pass.effectKey !== undefined) {
+-                        const runtimeUniforms = this._runtimeUniforms.get(pass.effectKey)
+-                        if (runtimeUniforms) {
+-                            pass = this._withRuntimeUniforms(pass, runtimeUniforms)
++        try {
++            // Upload coalesced async-init overlay canvases once per rendered frame
++            // before any pass samples them.
++            this._flushPendingAsyncUploads()
++
++            // Execute passes
++            if (this.graph && this.graph.passes) {
++                try {
++                    for (let i = 0; i < this.graph.passes.length; i++) {
++                        const originalPass = this.graph.passes[i]
++                        // Resolve authored viewport specs before the
++                        // oscillator proxy is built so the proxy can carry the
++                        // cached resolved box; re-resolve after uniform
++                        // resolution so param-driven viewports track the
++                        // frame's uniform values.
++                        if (originalPass.viewport !== undefined) {
++                            this.resolvePassViewport(originalPass)
++                        }
++                        let pass = this.resolvePassUniforms(originalPass, time)
++                        if (originalPass.viewport !== undefined) {
++                            this.resolvePassViewport(pass, originalPass)
++                        }
++                        // Bind onUpdate-returned uniforms. Fallback
++                        // semantics: a returned uniform binds only when the pass
++                        // does not already resolve that key, so authored and
++                        // step-provided values keep priority. Rare: only effects
++                        // with an onUpdate hook that returned uniforms contribute.
++                        if (this._hasRuntimeUniforms && pass.effectKey !== undefined) {
++                            const runtimeUniforms = this._runtimeUniforms.get(pass.effectKey)
++                            if (runtimeUniforms) {
++                                pass = this._withRuntimeUniforms(pass, runtimeUniforms)
++                            }
++                        }
++                        // Check pass conditions
++                        if (this.shouldSkipPass(pass)) {
++                            continue
+                         }
+-                    }
+-                    // Check pass conditions
+-                    if (this.shouldSkipPass(pass)) {
+-                        continue
+-                    }
+ 
+-                    // Determine iteration count (repeat N times per frame)
+-                    const repeatCount = this.resolveRepeatCount(pass)
++                        // Determine iteration count (repeat N times per frame)
++                        const repeatCount = this.resolveRepeatCount(pass)
+ 
+-                    for (let iter = 0; iter < repeatCount; iter++) {
+-                        // Execute pass
+-                        try {
+-                            const state = this.getFrameState()
+-                            this.backend.executePass(pass, state)
+-                            passCount++
+-                            this.updateFrameSurfaceBindings(pass, state)
+-                        } catch (err) {
+-                            console.error(`[Pipeline.render] ERROR executing pass ${pass.id}: ${err.detail || err.message || JSON.stringify(err)}`)
+-                            throw err
+-                        }
++                        for (let iter = 0; iter < repeatCount; iter++) {
++                            // Execute pass
++                            try {
++                                const state = this.getFrameState()
++                                this.backend.executePass(pass, state)
++                                passCount++
++                                this.updateFrameSurfaceBindings(pass, state)
++                            } catch (err) {
++                                console.error(`[Pipeline.render] ERROR executing pass ${pass.id}: ${err.detail || err.message || JSON.stringify(err)}`)
++                                throw err
++                            }
+ 
+-                        // Adopt this iteration's frame-local ping-pong bindings into
+-                        // the cross-frame surface record (frame-local maps remain
+-                        // the source of truth -- see adoptIterationBindings() doc).
+-                        if (repeatCount > 1) {
+-                            this.adoptIterationBindings(pass)
++                            // Adopt this iteration's frame-local ping-pong bindings into
++                            // the cross-frame surface record (frame-local maps remain
++                            // the source of truth -- see adoptIterationBindings() doc).
++                            if (repeatCount > 1) {
++                                this.adoptIterationBindings(pass)
++                            }
+                         }
+                     }
++                } catch (loopErr) {
++                    console.error(`[Pipeline.render] LOOP ERROR: ${loopErr.detail || loopErr.message || JSON.stringify(loopErr)}`)
++                    throw loopErr
+                 }
+-            } catch (loopErr) {
+-                console.error(`[Pipeline.render] LOOP ERROR: ${loopErr.detail || loopErr.message || JSON.stringify(loopErr)}`)
+-                throw loopErr
+             }
+-        }
+ 
+-        // Regenerate mip chains of mipmapped textures from their level-0
+-        // contents written by this frame's passes.
+-        if (this._mipTargets.length > 0 && typeof this.backend.generateMipmaps === 'function') {
+-            this.backend.generateMipmaps(this._mipTargets)
+-        }
++            // Regenerate mip chains of mipmapped textures from their level-0
++            // contents written by this frame's passes.
++            if (this._mipTargets.length > 0 && typeof this.backend.generateMipmaps === 'function') {
++                this.backend.generateMipmaps(this._mipTargets)
++            }
+ 
+-        // End frame
+-        this.backend.endFrame()
++            // End frame
++            this.backend.endFrame()
++            frameEnded = true
++        } finally {
++            if (!frameEnded) this.backend.abortFrame?.()
++        }
+ 
+         // Present the render surface to screen
+         // Use explicit render() directive or the last surface written to
+@@ -2731,8 +2961,8 @@
  
          const box = cacheHolder._viewportBox
          const uniforms = pass.uniforms || {}
@@ -1510,9 +2039,37 @@
          const widthSpec = spec.w ?? spec.width
          const heightSpec = spec.h ?? spec.height
          box.w = widthSpec !== undefined ? this.resolveDimension(widthSpec, this.width, uniforms) : this.width
+@@ -2995,6 +3225,7 @@
+             }
+         }
+         this._asyncRenders.clear()
++        this._pendingAsyncUploads.clear()
+ 
+         // Pending debounced regens would fire _startAsyncInit after dispose —
+         // a full CPU worm trace whose uploads all no-op on the dead backend.
+@@ -3110,7 +3341,18 @@
+     }
+ 
+     const pipeline = new Pipeline(graph, backend, options)
+-    await pipeline.init(options.width || 800, options.height || 600)
++    try {
++        await pipeline.init(options.width || 800, options.height || 600)
++    } catch (err) {
++        // A half-initialized pipeline must not leak the GPU resources its
++        // backend already allocated; dispose what was built, then rethrow.
++        try {
++            pipeline.dispose?.()
++        } catch (disposeError) {
++            console.warn('Failed to dispose a pipeline whose init failed', disposeError)
++        }
++        throw err
++    }
+ 
+     return pipeline
+ }
 --- a/shaders/src/renderer/canvas.js
 +++ b/shaders/src/renderer/canvas.js
-@@ -1353,14 +1353,46 @@
+@@ -1353,24 +1353,84 @@
                  // accepted graph, its programs and its surfaces in place, so
                  // the next frames render the accepted program.
                  const newGraph = compileGraphFor(compilationPipeline, dsl, { shaderOverrides })
@@ -1565,7 +2122,62 @@
                      // Recompile failed, need to create a new pipeline from scratch
                      compilationPipeline.isCompiling = false
                      const previousPipeline = compilationPipeline
-@@ -1812,6 +1844,11 @@
+-                    const replacementPipeline = await this._createRuntime(dsl, {
+-                        canvas: this._canvas,
+-                        width: this._width,
+-                        height: this._height,
+-                        preferWebGPU: this._preferWebGPU,
+-                        shaderOverrides
+-                    })
++                    // A WebGPU replacement backend requests its own device and
++                    // reconfigures the canvas' shared context before its init
++                    // can fail. If the replacement does not take over, the
++                    // retained accepted graph cannot present: the swapchain
++                    // textures belong to another device. Hand the context back
++                    // to the accepted device whenever the replacement throws.
++                    const acceptedBackend = previousPipeline?.backend
++                    const restoreCanvasContext = acceptedBackend?.device && acceptedBackend?.context &&
++                        typeof navigator !== 'undefined' && navigator.gpu
++                        ? () => {
++                            try {
++                                acceptedBackend.context.configure({
++                                    device: acceptedBackend.device,
++                                    format: navigator.gpu.getPreferredCanvasFormat(),
++                                    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_DST,
++                                    alphaMode: 'premultiplied'
++                                })
++                            } catch (contextError) {
++                                console.warn('Failed to restore WebGPU canvas context', contextError)
++                            }
++                        }
++                        : null
++                    let replacementPipeline
++                    try {
++                        replacementPipeline = await this._createRuntime(dsl, {
++                            canvas: this._canvas,
++                            width: this._width,
++                            height: this._height,
++                            preferWebGPU: this._preferWebGPU,
++                            shaderOverrides
++                        })
++                    } catch (replacementError) {
++                        restoreCanvasContext?.()
++                        throw replacementError
++                    }
+                     if (!this._isLifecycleCurrent(lifecycleGeneration) ||
+                         this._pipeline !== previousPipeline) {
+                         this._disposeStalePipeline(replacementPipeline, lifecycleGeneration)
+@@ -1780,6 +1840,9 @@
+         }
+         if (namespace !== undefined && namespace !== 'user') fail('namespace must be user')
+         if (starter !== undefined && typeof starter !== 'boolean') fail('starter must be boolean')
++        for (const field of ['onInit', 'onUpdate', 'onDestroy', 'asyncInit']) {
++            if (definition[field] !== undefined && typeof definition[field] !== 'function') fail(`${field} must be a function`)
++        }
+         if (!Array.isArray(passes) || passes.length === 0) fail('passes must be a nonempty array')
+         if (!isRecord(shaders)) fail('loaded shaders are required')
+         const hasSource = source => typeof source === 'string' && source.trim().length > 0
+@@ -1812,6 +1875,11 @@
              }
          }
          if (definition.paramAliases !== undefined) fail('paramAliases is no longer supported')
@@ -1577,7 +2189,7 @@
          if (getEffect(`user.${func}`) || getEffect(`user/${func}`)) fail(`user.${func} is already registered`)
  
          const instance = new Effect({ ...definition, func, namespace: 'user' })
-@@ -2260,14 +2297,11 @@
+@@ -2260,14 +2328,11 @@
      // Mesh Loading (for meshLoader effect OBJ import)
      // =========================================================================
  
@@ -1595,7 +2207,7 @@
          this._meshCache.set(meshId, {
              positionData: packed.positionData,
              normalData: packed.normalData,
-@@ -2296,11 +2330,11 @@
+@@ -2296,11 +2361,11 @@
  
          try {
              // Dynamic import to avoid loading parser until needed
@@ -1610,7 +2222,7 @@
              return { success: true, vertexCount: result.vertexCount }
          } catch (err) {
              console.error('[Canvas] Failed to load OBJ:', err)
-@@ -2321,10 +2355,10 @@
+@@ -2321,10 +2386,10 @@
          }
  
          try {
@@ -1626,7 +2238,21 @@
              console.error('[Canvas] Failed to parse OBJ:', err)
 --- a/shaders/src/runtime/backends/webgl2.js
 +++ b/shaders/src/runtime/backends/webgl2.js
-@@ -52,7 +52,12 @@
+@@ -22,6 +22,13 @@
+ // window after each compile/allocation and skipped in steady state.
+ const GL_ERROR_CHECK_FRAMES = 3
+ 
++// Cumulative RGBA8 upload bytes permitted outside a beginFrame/endFrame pair
++// before forcing a synchronous GPU drain. Without a presenting frame, ANGLE
++// Metal retains staging buffers for queued texImage2D uploads until the command
++// buffer is submitted and retired; flushing every off-frame upload and draining
++// past this budget bounds GPU-process memory for any direct caller.
++const OFF_FRAME_UPLOAD_DRAIN_BYTES = 64 * 1024 * 1024
++
+ /**
+  * Full mip chain length for a 2D texture dimension pair.
+  * @param {number} width
+@@ -52,7 +59,12 @@
          this.fbos = new Map() // texture_id -> framebuffer
          this.depthBuffers = new Map() // fbo -> depth renderbuffer (for mesh rendering)
          this.fullscreenVAO = null
@@ -1639,12 +2265,28 @@
          this.maxTextureUnits = 16
          // Frames remaining with per-pass GL error checking armed (see
          // GL_ERROR_CHECK_FRAMES). Re-armed by compileProgram() and
-@@ -263,31 +268,53 @@
+@@ -63,6 +75,8 @@
+         // after endFrame()'s decrement in Pipeline.render(), and reading the
+         // live counter there would silently skip the last armed frame.
+         this._glCheckThisFrame = false
++        this._inFrame = false
++        this._offFrameUploadBytes = 0
+         // Queryable structured diagnostics for the historically-silent
+         // unknown-format fallback; thrown failures use the
+         // ShaderDiagnostic union directly.
+@@ -263,31 +277,53 @@
              fragColor = texture(u_texture, v_texCoord);
          }`
  
 -        const vertShader = this.compileShader(gl.VERTEX_SHADER, vs)
 -        const fragShader = this.compileShader(gl.FRAGMENT_SHADER, fs)
+-
+-        const program = gl.createProgram()
+-        gl.attachShader(program, vertShader)
+-        gl.attachShader(program, fragShader)
+-
+-        // Ensure a_position is at location 0 to match VAO
+-        gl.bindAttribLocation(program, 0, 'a_position')
 +        let vertShader = null
 +        let fragShader = null
 +        let program = null
@@ -1657,26 +2299,19 @@
 +            gl.attachShader(program, vertShader)
 +            gl.attachShader(program, fragShader)
  
--        const program = gl.createProgram()
--        gl.attachShader(program, vertShader)
--        gl.attachShader(program, fragShader)
--
--        // Ensure a_position is at location 0 to match VAO
--        gl.bindAttribLocation(program, 0, 'a_position')
-+            // Ensure a_position is at location 0 to match VAO
-+            gl.bindAttribLocation(program, 0, 'a_position')
- 
 -        gl.linkProgram(program)
-+            gl.linkProgram(program)
- 
+-
 -        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
 -            console.error('Failed to link present program')
 -            return null
 -        }
--
++            // Ensure a_position is at location 0 to match VAO
++            gl.bindAttribLocation(program, 0, 'a_position')
+ 
 -        gl.deleteShader(vertShader)
 -        gl.deleteShader(fragShader)
--
++            gl.linkProgram(program)
+ 
 -        return {
 -            handle: program,
 -            uniforms: {
@@ -1715,7 +2350,7 @@
          }
      }
  
-@@ -309,6 +336,11 @@
+@@ -309,6 +345,11 @@
          gl.bindVertexArray(null)
          gl.bindBuffer(gl.ARRAY_BUFFER, null)
  
@@ -1727,7 +2362,7 @@
          return vao
      }
  
-@@ -446,12 +478,18 @@
+@@ -446,12 +487,18 @@
              if (existing.width !== width || existing.height !== height) {
                  gl.bindRenderbuffer(gl.RENDERBUFFER, existing.buffer)
                  gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, width, height)
@@ -1746,7 +2381,7 @@
          // Create new depth renderbuffer
          const depthBuffer = gl.createRenderbuffer()
          gl.bindRenderbuffer(gl.RENDERBUFFER, depthBuffer)
-@@ -467,7 +505,7 @@
+@@ -467,7 +514,7 @@
              console.warn(`[ensureDepthBuffer] FBO incomplete after adding depth: ${status}`)
          }
  
@@ -1755,7 +2390,25 @@
          gl.bindRenderbuffer(gl.RENDERBUFFER, null)
  
          this.depthBuffers.set(fbo, { buffer: depthBuffer, width, height })
-@@ -778,10 +816,17 @@
+@@ -693,6 +740,17 @@
+         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
+         gl.bindTexture(gl.TEXTURE_2D, null)
+ 
++        if (!this._inFrame) {
++            this._offFrameUploadBytes += width * height * 4
++            if (this._offFrameUploadBytes >= OFF_FRAME_UPLOAD_DRAIN_BYTES) {
++                this._offFrameUploadBytes = 0
++                if (typeof gl.finish === 'function') gl.finish()
++                else if (typeof gl.flush === 'function') gl.flush()
++            } else if (typeof gl.flush === 'function') {
++                gl.flush()
++            }
++        }
++
+         return { width, height }
+     }
+ 
+@@ -778,10 +836,17 @@
      }
  
      /**
@@ -1777,7 +2430,7 @@
       * @param {string} textureId
       * @returns {{width:number, height:number, data:Uint8Array}}
       */
-@@ -798,7 +843,23 @@
+@@ -798,7 +863,23 @@
          const out = new Uint8Array(width * height * 4)
          if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) {
              const isFloat = glFormat && (glFormat.type === gl.HALF_FLOAT || glFormat.type === gl.FLOAT)
@@ -1802,7 +2455,7 @@
                  const buf = new Float32Array(width * height * 4)
                  gl.readPixels(0, 0, width, height, gl.RGBA, gl.FLOAT, buf)
                  for (let i = 0; i < out.length; i++) {
-@@ -831,6 +892,7 @@
+@@ -831,6 +912,7 @@
          // Delete single-texture FBO for this texture
          const fbo = this.fbos.get(id)
          if (fbo) {
@@ -1810,7 +2463,7 @@
              gl.deleteFramebuffer(fbo)
              this.fbos.delete(id)
          }
-@@ -844,12 +906,32 @@
+@@ -844,12 +926,32 @@
              }
          }
          for (const mrtId of mrtToDelete) {
@@ -1844,7 +2497,7 @@
       * Clear a texture to transparent black.
       * Used to clear surfaces when chains are deleted.
       * @param {string} id - Texture ID
-@@ -976,7 +1058,20 @@
+@@ -976,7 +1078,20 @@
       * @param {object} program - An entry of this.programs
       */
      releaseProgram(program) {
@@ -1866,7 +2519,7 @@
      }
  
      async compileProgram(id, spec) {
-@@ -1002,63 +1097,89 @@
+@@ -1002,63 +1117,89 @@
              ? this.injectDefines(spec.vertex, spec.defines)
              : spec.vertex || DEFAULT_VERTEX_SHADER
          const usingDefaultVertex = !spec.vertex
@@ -1941,7 +2594,8 @@
 -        this.glErrorCheckFrames = GL_ERROR_CHECK_FRAMES
 -        this._glCheckThisFrame = true
 +            gl.linkProgram(program)
-+
+ 
+-        return compiledProgram
 +            if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
 +                const log = gl.getProgramInfoLog(program)
 +                throw new ShaderDiagnostic({
@@ -1953,8 +2607,7 @@
 +                    messages: parseGLSLInfoLog(log)
 +                })
 +            }
- 
--        return compiledProgram
++
 +            // Clean up shaders
 +            gl.deleteShader(vertShader)
 +            vertShader = null
@@ -2006,7 +2659,7 @@
      }
  
      compileShader(type, source) {
-@@ -1161,39 +1282,52 @@
+@@ -1161,39 +1302,52 @@
          if (!count || !spec.uniformLayout) return blocks
  
          const maxBlockSize = gl.getParameter(gl.MAX_UNIFORM_BLOCK_SIZE)
@@ -2090,7 +2743,7 @@
          }
  
          return blocks
-@@ -1335,24 +1469,24 @@
+@@ -1335,24 +1489,24 @@
              gl.drawBuffers(drawBuffers)
          }
  
@@ -2129,7 +2782,7 @@
  
          // Bind input textures
          this.bindTextures(effectivePass, program, state)
-@@ -1490,7 +1624,8 @@
+@@ -1490,7 +1644,8 @@
                  if (typeof uniformValue === 'number' && uniformValue > 0) {
                      count = uniformValue
                  }
@@ -2139,7 +2792,7 @@
                  // Derive vertex count from mesh position texture
                  let refTex = null
                  if (effectivePass.inputs) {
-@@ -1586,7 +1721,7 @@
+@@ -1586,7 +1741,7 @@
          }
  
          // If outputs exist but use compute conventions (outputBuffer -> fragColor)
@@ -2148,7 +2801,7 @@
              renderPass.outputs = {}
              for (const [key, texId] of Object.entries(pass.outputs)) {
                  // Normalize output names
-@@ -1653,11 +1788,15 @@
+@@ -1653,11 +1808,15 @@
                  texture = this.defaultTexture
              }
  
@@ -2166,10 +2819,33 @@
  
              // Bind sampler uniform
              const uniform = program.uniforms[samplerName]
-@@ -1901,6 +2040,34 @@
+@@ -1883,6 +2042,8 @@
+ 
+     beginFrame() {
+         const gl = this.gl
++        this._inFrame = true
++        this._offFrameUploadBytes = 0
+         gl.clearColor(0, 0, 0, 0)
+ 
+         // Latch the error-check state for this whole frame (see constructor)
+@@ -1891,6 +2052,8 @@
+ 
+     endFrame() {
+         const gl = this.gl
++        this._inFrame = false
++        this._offFrameUploadBytes = 0
+         gl.flush()
+ 
+         // Burn down the post-compile/allocation error-check window one frame
+@@ -1901,6 +2064,39 @@
          }
      }
  
++    abortFrame() {
++        this._inFrame = false
++        this._offFrameUploadBytes = 0
++    }
++
 +    /**
 +     * Resolve once the GL pipeline has retired all submitted work.
 +     *
@@ -2201,7 +2877,7 @@
      present(textureId) {
          const gl = this.gl
          const tex = this.textures.get(textureId)
-@@ -1954,13 +2121,17 @@
+@@ -1954,13 +2150,17 @@
              this.textures.clear()
          }
  
@@ -2223,7 +2899,7 @@
  
          if (this.presentProgram?.handle) {
              gl.deleteProgram(this.presentProgram.handle)
-@@ -1972,11 +2143,23 @@
+@@ -1972,11 +2172,23 @@
              this.fullscreenVAO = null
          }
  
@@ -2247,7 +2923,16 @@
          // Depth renderbuffers live outside this.textures, so free them
          // explicitly — destroyTexture only releases per-texture FBOs.
          for (const entry of this.depthBuffers.values()) {
-@@ -2109,7 +2292,7 @@
+@@ -1987,6 +2199,8 @@
+         this.depthBuffers.clear()
+ 
+         this.fbos.clear()
++        this._inFrame = false
++        this._offFrameUploadBytes = 0
+ 
+         if (options?.loseContext) {
+             const loseCtx = gl.getExtension('WEBGL_lose_context')
+@@ -2109,7 +2323,7 @@
              'one-minus-dst-alpha': gl.ONE_MINUS_DST_ALPHA
          }
  
@@ -2364,7 +3049,47 @@
  
          // Uniform buffer pool for efficient buffer reuse
          this.uniformBufferPool = []
-@@ -1338,39 +1424,53 @@
+@@ -996,6 +1082,39 @@
+     }
+ 
+     /**
++     * Delete a compiled program that no graph renders with. Destroys the
++     * program's pipelines and shader modules; WebGPU destroy() is idempotent,
++     * so a program released twice (retention handback, then prune) is safe.
++     * The backend's shared default vertex module outlives individual
++     * programs and is never destroyed here.
++     * @param {object} program - An entry of this.programs
++     */
++    releaseProgram(program) {
++        if (!program) return
++        if (program.pipelineCache instanceof Map) {
++            for (const pipeline of program.pipelineCache.values()) pipeline?.destroy?.()
++            program.pipelineCache.clear()
++        }
++        if (program.pipelines instanceof Map) {
++            for (const pipeline of program.pipelines.values()) pipeline?.destroy?.()
++            program.pipelines.clear()
++        }
++        if (program.pipeline) {
++            program.pipeline.destroy?.()
++            program.pipeline = null
++        }
++        if (program.module && program.module !== this.defaultVertexModule) {
++            program.module.destroy?.()
++        }
++        if (program.fragmentModule && program.fragmentModule !== this.defaultVertexModule) {
++            program.fragmentModule.destroy?.()
++        }
++        if (program.vertexModule && program.vertexModule !== this.defaultVertexModule) {
++            program.vertexModule.destroy?.()
++        }
++    }
++
++    /**
+      * Detect entry point names from WGSL source.
+      * Looks for @vertex fn name and @fragment fn name patterns.
+      */
+@@ -1338,39 +1457,53 @@
          const fragmentEntryPoint = spec.fragmentEntryPoint || spec.entryPoint || DEFAULT_FRAGMENT_ENTRY_POINT
          const outputFormat = this.resolveFormat(spec?.outputFormat || 'rgba16float')
  
@@ -2448,7 +3173,7 @@
  
          const programInfo = {
              module: fragmentModule,
-@@ -1382,6 +1482,9 @@
+@@ -1382,6 +1515,9 @@
              fragmentEntryPoint,
              outputFormat,
              pipelineCache,
@@ -2458,7 +3183,7 @@
              bindings, // Store parsed bindings for bind group creation
              samplerTextureNames: this.parseSamplerTextureUses(source + '\n' + (vertexSource || '')),
              // See compileComputeProgram for what this flag is for.
-@@ -1418,10 +1521,8 @@
+@@ -1418,10 +1554,8 @@
          while ((bindingMatch = bindingRegex.exec(source)) !== null) {
              const structName = bindingMatch[1]
              // Find the matching struct declaration.
@@ -2471,7 +3196,7 @@
              // Compute the byte size of the struct body.
              const size = this.computeWgslStructSize(body)
              if (size > largestSize) largestSize = size
-@@ -1913,7 +2014,11 @@
+@@ -1913,7 +2047,11 @@
              let bindingType = 'unknown'
              if (typeDecl.includes('texture_storage_2d') || typeDecl.includes('texture_storage_3d')) {
                  bindingType = 'storage_texture'
@@ -2484,7 +3209,7 @@
                  bindingType = 'texture'
              } else if (typeDecl === 'sampler') {
                  bindingType = 'sampler'
-@@ -2272,9 +2377,10 @@
+@@ -2272,9 +2410,10 @@
              colorAttachments
          })
  
@@ -2498,7 +3223,7 @@
          }
  
          // Create bind group for this pass
-@@ -2344,24 +2450,64 @@
+@@ -2344,24 +2483,64 @@
       * @returns {GPUTexture} - Depth texture for mesh rendering
       */
      getDepthTexture(width, height) {
@@ -2578,7 +3303,7 @@
      }
  
      /**
-@@ -2451,7 +2597,16 @@
+@@ -2451,7 +2630,16 @@
              const [srcFactor, dstFactor] = blend
              const toFactor = (factor) => {
                  // Convert uppercase WebGL-style constants to lowercase WebGPU-style
@@ -2596,7 +3321,7 @@
                  return null
              }
  
-@@ -2468,18 +2623,20 @@
+@@ -2468,18 +2656,20 @@
      }
  
      resolveViewport(pass, tex) {
@@ -2622,7 +3347,7 @@
          if (this.context?.canvas) {
              return { x: 0, y: 0, w: this.context.canvas.width, h: this.context.canvas.height }
          }
-@@ -2541,7 +2698,7 @@
+@@ -2541,7 +2731,7 @@
          }
  
          // Auto-detect from mesh texture dimensions
@@ -2631,7 +3356,7 @@
              let refTex = null
  
              if (pass.inputs) {
-@@ -3330,6 +3487,21 @@
+@@ -3330,6 +3520,21 @@
       * Legacy bind group creation for shaders that don't have parsed bindings.
       */
      createLegacyBindGroup(pass, program, state) {
@@ -2653,7 +3378,7 @@
          const entries = []
          let binding = 0
  
-@@ -3835,6 +4007,15 @@
+@@ -3835,6 +4040,15 @@
          }
      }
  
@@ -2669,7 +3394,7 @@
      present(textureId) {
          if (!this.context) return
  
-@@ -3877,13 +4058,23 @@
+@@ -3877,13 +4091,23 @@
              this.textures.clear()
          }
  
@@ -2698,7 +3423,7 @@
          }
  
          this.programs.clear()
-@@ -4236,6 +4427,17 @@
+@@ -4236,6 +4460,17 @@
      /**
       * Read pixels from a texture for testing purposes.
       * Note: This is async due to WebGPU's buffer mapping requirements.
@@ -2716,7 +3441,7 @@
       * @param {string} textureId - The texture ID to read from
       * @returns {Promise<{width: number, height: number, data: Uint8Array}>}
       */
-@@ -4253,6 +4455,10 @@
+@@ -4253,6 +4488,10 @@
              bytesPerPixel = 8 // 2 bytes per channel * 4 channels
          } else if (gpuFormat === 'rgba32float') {
              bytesPerPixel = 16 // 4 bytes per channel * 4 channels
@@ -2727,7 +3452,7 @@
          }
  
          const bytesPerRow = Math.ceil(width * bytesPerPixel / 256) * 256 // Align to 256 bytes
-@@ -4310,6 +4516,27 @@
+@@ -4310,6 +4549,27 @@
                      }
                  }
              }
