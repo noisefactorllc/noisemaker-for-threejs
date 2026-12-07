@@ -20,6 +20,11 @@
       "file": "adapter/src/engine-browser.js",
       "with": "export-kit/overlay/engine-browser.js",
       "anchor": "const EFFECTS_BASE = new URL('../vendor/noisemaker/effects/', import.meta.url)"
+    },
+    {
+      "file": "adapter/src/runtime/shaders-pragma.js",
+      "with": "export-kit/overlay/shaders-pragma.js",
+      "anchor": "export const DEFAULT_SHADERS_CDN_ORIGIN = 'https://shaders.noisedeck.app'"
     }
   ],
   "licenses": [
