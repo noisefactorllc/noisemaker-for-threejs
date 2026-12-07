@@ -13,7 +13,16 @@
  */
 import * as THREE from 'three'
 import { Backend, FrameExportQueue, WebGL2Backend } from '../engine-browser.js'
-import { formatToType, fullscreenTriangle, stripVersion, parseUniformSizes, DEFAULT_VERTEX_SHADER } from './three-resources.js'
+import {
+  formatToType,
+  fullscreenTriangle,
+  stripVersion,
+  parseUniformSizes,
+  parseUniformTypes,
+  coerceDiscreteInt,
+  canonicalizeFloat,
+  DEFAULT_VERTEX_SHADER,
+} from './three-resources.js'
 import { ThreeFrameExportAdapter } from './three-frame-export.js'
 
 // Parity + integration require pure-linear pixels everywhere: no sRGB decode on
@@ -90,9 +99,41 @@ function normalizePackedUniformLayout(layout) {
   if (Array.isArray(layout)) return layout
   const out = []
   for (const [name, spec] of Object.entries(layout || {})) {
-    out.push({ name, slot: spec.slot, components: spec.components })
+    out.push({ name, slot: spec.slot, components: spec.components, type: spec.type })
   }
   return out
+}
+
+function coerceTypedUniformValue(value, glslType, name, truncateInt = false) {
+  if (!glslType) return canonicalizeFloat(value)
+  if (glslType === 'int' || glslType === 'uint') {
+    return coerceDiscreteInt(value, { truncate: truncateInt, unsigned: glslType === 'uint', name })
+  }
+  if (glslType === 'ivec2' || glslType === 'ivec3' || glslType === 'ivec4' ||
+      glslType === 'uvec2' || glslType === 'uvec3' || glslType === 'uvec4') {
+    const unsigned = glslType.startsWith('u')
+    if (Array.isArray(value)) {
+      return value.map((item) => coerceDiscreteInt(item, { truncate: truncateInt, unsigned, name }))
+    }
+    if (typeof value === 'number' || typeof value === 'boolean') {
+      return coerceDiscreteInt(value, { truncate: truncateInt, unsigned, name })
+    }
+  }
+  if (glslType === 'bool') {
+    if (typeof value === 'boolean') return value ? 1 : 0
+    if (typeof value === 'number') return Math.round(value) ? 1 : 0
+  }
+  return canonicalizeFloat(value)
+}
+
+function writePackedScalar(view, offset, value, type, name) {
+  if (type === 'int' || type === 'i32') {
+    view.setInt32(offset, coerceDiscreteInt(value, { name }), true)
+  } else if (type === 'uint' || type === 'u32') {
+    view.setUint32(offset, coerceDiscreteInt(value, { unsigned: true, name }), true)
+  } else {
+    view.setFloat32(offset, canonicalizeFloat(value), true)
+  }
 }
 
 function getPackedUniformLayoutSize(layout) {
@@ -361,7 +402,18 @@ export class ThreeBackend extends Backend {
       depthWrite: false,
       blending: THREE.NoBlending,
     })
-    const program = { material, spec, uniformSizes: parseUniformSizes(source) }
+    const program = {
+      material,
+      spec,
+      uniformSizes: {
+        ...(spec.vertex ? parseUniformSizes(spec.vertex) : {}),
+        ...parseUniformSizes(source),
+      },
+      uniformTypes: {
+        ...(spec.vertex ? parseUniformTypes(spec.vertex) : {}),
+        ...parseUniformTypes(source),
+      },
+    }
     this.releaseProgram(this.programs.get(id))
     this.programs.set(id, program)
     return program
@@ -427,13 +479,14 @@ export class ThreeBackend extends Backend {
     return this.textures.get(outputId)?.target ?? null
   }
 
-  setUniform(material, name, value, sizes) {
+  setUniform(material, name, value, sizes, types, truncateInt = false) {
     let u = material.uniforms[name]
     if (!u) {
       u = { value: null }
       material.uniforms[name] = u
     }
-    u.value = fitVec(toUniformValue(value), sizes?.[name])
+    const fitted = fitVec(toUniformValue(value), sizes?.[name])
+    u.value = coerceTypedUniformValue(fitted, types?.[name], name, truncateInt)
   }
 
   // --- std140 uniform blocks (UBO) ---
@@ -523,15 +576,15 @@ export class ThreeBackend extends Backend {
       const comps = entry.components
       if (comps.length === 1) {
         const offset = slotOffset + UBO_COMPONENT_OFFSET[comps]
-        if (typeof value === 'number') view.setFloat32(offset, value, true)
+        if (typeof value === 'number') writePackedScalar(view, offset, value, entry.type, entry.name)
       } else {
         const base = slotOffset + UBO_COMPONENT_OFFSET[comps[0]]
         if (Array.isArray(value)) {
           for (let i = 0; i < Math.min(value.length, comps.length); i++) {
-            view.setFloat32(base + i * 4, value[i], true)
+            writePackedScalar(view, base + i * 4, value[i], entry.type, entry.name)
           }
         } else if (typeof value === 'number') {
-          view.setFloat32(base, value, true)
+          writePackedScalar(view, base, value, entry.type, entry.name)
         }
       }
     }
@@ -609,11 +662,13 @@ export class ThreeBackend extends Backend {
     if (!prog) throw new Error(`ThreeBackend: program not found: ${pass.program} (pass ${pass.id})`)
     const material = prog.material
     const sizes = prog.uniformSizes
+    const types = prog.uniformTypes
+    const truncateInt = Boolean(pass.legacy1x || state.legacy1x)
     if (state.globalUniforms) {
-      for (const [k, v] of Object.entries(state.globalUniforms)) this.setUniform(material, k, v, sizes)
+      for (const [k, v] of Object.entries(state.globalUniforms)) this.setUniform(material, k, v, sizes, types, truncateInt)
     }
     if (pass.uniforms) {
-      for (const [k, v] of Object.entries(pass.uniforms)) this.setUniform(material, k, v, sizes)
+      for (const [k, v] of Object.entries(pass.uniforms)) this.setUniform(material, k, v, sizes, types, truncateInt)
     }
     if (pass.inputs) {
       for (const [samplerName, texId] of Object.entries(pass.inputs)) {

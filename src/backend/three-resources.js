@@ -93,6 +93,52 @@ const GLSL_UNIFORM_COMPONENTS = {
   bvec2: 2, bvec3: 3, bvec4: 4,
 }
 
+export const DISCRETE_INT_LIMIT = 16777216 // 2^24 exact binary32 integer bound
+
+/**
+ * Coerce a discrete integer uniform value to an exact binary32 integer:
+ * rejects non-finite values and magnitudes >= 2^24 (before and after rounding),
+ * rounds fractional values in binary64 via Math.round (half toward +Infinity),
+ * and canonicalizes -0 to +0. Under legacy 1.x shaders (`truncate: true`),
+ * keeps WebIDL GLint truncation.
+ */
+export function coerceDiscreteInt(value, { truncate = false, unsigned = false, name = '' } = {}) {
+  if (typeof value === 'boolean') return value ? 1 : 0
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    throw new TypeError(`Integer uniform${name ? ` "${name}"` : ''} must be a finite number`)
+  }
+  if (Math.abs(value) >= DISCRETE_INT_LIMIT) {
+    throw new RangeError(`Integer uniform${name ? ` "${name}"` : ''} must satisfy |value| < 2^24`)
+  }
+  const rounded = truncate ? (value | 0) : Math.round(value)
+  if (Math.abs(rounded) >= DISCRETE_INT_LIMIT) {
+    throw new RangeError(`Integer uniform${name ? ` "${name}"` : ''} rounds outside |value| < 2^24`)
+  }
+  const canonical = rounded === 0 ? 0 : rounded
+  if (unsigned) {
+    if (canonical < 0) {
+      throw new RangeError(`Unsigned integer uniform${name ? ` "${name}"` : ''} must be non-negative`)
+    }
+    return canonical >>> 0
+  }
+  return canonical
+}
+
+/**
+ * Canonicalize -0 to +0 on scalar or array float uniform values.
+ */
+export function canonicalizeFloat(value) {
+  if (typeof value === 'number') return Object.is(value, -0) ? 0 : value
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (typeof value[i] === 'number' && Object.is(value[i], -0)) {
+        return value.map((item) => (typeof item === 'number' && Object.is(item, -0) ? 0 : item))
+      }
+    }
+  }
+  return value
+}
+
 /**
  * Parse `uniform vecN <name>;` declarations from GLSL source into {name: components}.
  *
@@ -116,4 +162,20 @@ export function parseUniformSizes(source) {
     if (c) sizes[name] = c
   }
   return sizes
+}
+
+/**
+ * Parse `uniform <type> <name>;` declarations from GLSL source into {name: glslType}.
+ * Skips samplers and array uniforms, matching parseUniformSizes.
+ */
+export function parseUniformTypes(source) {
+  const types = {}
+  const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\]]*\])\s*)?;/g
+  let m
+  while ((m = re.exec(source))) {
+    const [, type, name, isArray] = m
+    if (isArray) continue
+    if (GLSL_UNIFORM_COMPONENTS[type]) types[name] = type
+  }
+  return types
 }
