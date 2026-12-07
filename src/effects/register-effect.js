@@ -166,9 +166,6 @@ export async function registerPortableEffect (core, definition) {
     if (definition.format === PORTABLE_FORMAT && definition.version !== PORTABLE_VERSION) {
       fail(`unsupported Portable format version ${definition.version}; supported version is ${PORTABLE_VERSION}`)
     }
-    if (definition.format === undefined && definition.version !== undefined && definition.version !== PORTABLE_VERSION) {
-      fail(`unsupported Portable format version ${definition.version}; supported version is ${PORTABLE_VERSION}`)
-    }
   }
   const { namespace, shaders, globals, starter } = definition
   const passes = Array.isArray(definition.passes)
@@ -244,7 +241,7 @@ export async function registerPortableEffect (core, definition) {
 
   const instance = new core.Effect({ ...definition, passes, func, namespace: 'user' })
   instance.shaders = shaders
-  for (const field of ['cooperatingGroups', 'tiling', 'tilingReason', 'samplingRadius', 'loopLevel', 'includes', 'outputTex3d', 'outputGeo']) {
+  for (const field of ['cooperatingGroups', 'tiling', 'tilingReason', 'samplingRadius', 'loopLevel', 'outputTex3d', 'outputGeo']) {
     if (definition[field] !== undefined && instance[field] === undefined) instance[field] = definition[field]
   }
   instance.starter = starter ?? !passes.some((pass) =>

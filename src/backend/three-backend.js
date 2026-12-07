@@ -19,8 +19,7 @@ import {
   stripVersion,
   parseUniformSizes,
   parseUniformTypes,
-  coerceDiscreteInt,
-  canonicalizeFloat,
+  roundDiscreteIntForUpload,
   DEFAULT_VERTEX_SHADER,
 } from './three-resources.js'
 import { ThreeFrameExportAdapter } from './three-frame-export.js'
@@ -108,35 +107,35 @@ function normalizePackedUniformLayout(layout) {
   return out
 }
 
-function coerceTypedUniformValue(value, glslType, name, truncateInt = false) {
-  if (!glslType) return canonicalizeFloat(value)
+function coerceTypedUniformValue(value, glslType, _name, truncateInt = false) {
+  if (!glslType) return value
   if (glslType === 'int' || glslType === 'uint') {
-    return coerceDiscreteInt(value, { truncate: truncateInt, unsigned: glslType === 'uint', name })
+    return roundDiscreteIntForUpload(value, { truncate: truncateInt, unsigned: glslType === 'uint' })
   }
   if (glslType === 'ivec2' || glslType === 'ivec3' || glslType === 'ivec4' ||
       glslType === 'uvec2' || glslType === 'uvec3' || glslType === 'uvec4') {
     const unsigned = glslType.startsWith('u')
     if (Array.isArray(value)) {
-      return value.map((item) => coerceDiscreteInt(item, { truncate: truncateInt, unsigned, name }))
+      return value.map((item) => roundDiscreteIntForUpload(item, { truncate: truncateInt, unsigned }))
     }
     if (typeof value === 'number' || typeof value === 'boolean') {
-      return coerceDiscreteInt(value, { truncate: truncateInt, unsigned, name })
+      return roundDiscreteIntForUpload(value, { truncate: truncateInt, unsigned })
     }
   }
   if (glslType === 'bool') {
     if (typeof value === 'boolean') return value ? 1 : 0
     if (typeof value === 'number') return Math.round(value) ? 1 : 0
   }
-  return canonicalizeFloat(value)
+  return value
 }
 
-function writePackedScalar(view, offset, value, type, name) {
+function writePackedScalar(view, offset, value, type) {
   if (type === 'int' || type === 'i32') {
-    view.setInt32(offset, coerceDiscreteInt(value, { name }), true)
+    view.setInt32(offset, roundDiscreteIntForUpload(value), true)
   } else if (type === 'uint' || type === 'u32') {
-    view.setUint32(offset, coerceDiscreteInt(value, { unsigned: true, name }), true)
+    view.setUint32(offset, roundDiscreteIntForUpload(value, { unsigned: true }), true)
   } else {
-    view.setFloat32(offset, canonicalizeFloat(value), true)
+    view.setFloat32(offset, value, true)
   }
 }
 
@@ -668,12 +667,15 @@ export class ThreeBackend extends Backend {
     const material = prog.material
     const sizes = prog.uniformSizes
     const types = prog.uniformTypes
-    const truncateInt = Boolean(pass.legacy1x || state.legacy1x)
+    const legacy1x = Boolean(state?.graph?.shaders)
     if (state.globalUniforms) {
-      for (const [k, v] of Object.entries(state.globalUniforms)) this.setUniform(material, k, v, sizes, types, truncateInt)
+      for (const [k, v] of Object.entries(state.globalUniforms)) this.setUniform(material, k, v, sizes, types, legacy1x)
     }
     if (pass.uniforms) {
-      for (const [k, v] of Object.entries(pass.uniforms)) this.setUniform(material, k, v, sizes, types, truncateInt)
+      for (const [k, v] of Object.entries(pass.uniforms)) {
+        const truncateInt = legacy1x && !pass.uniformSpecs?.[k]?.legacyRound
+        this.setUniform(material, k, v, sizes, types, truncateInt)
+      }
     }
     if (pass.inputs) {
       for (const [samplerName, texId] of Object.entries(pass.inputs)) {

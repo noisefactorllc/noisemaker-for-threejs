@@ -67,7 +67,7 @@ test('parseUniformTypes classifies GLSL int, uint, ivec, uvec, bool, and float u
   })
 })
 
-test('ThreeBackend.setUniform rounds int/ivec/uint uniforms via Math.round, canonicalizes -0, and refuses |x| >= 2^24', async () => {
+test('ThreeBackend.setUniform rounds int/ivec/uint uniforms via Math.round without draw-time throws and passes float -0 through', async () => {
   const backend = new ThreeBackend(makeMockRenderer())
   const prog = await backend.compileProgram('int-prog', {
     glsl: [
@@ -75,11 +75,13 @@ test('ThreeBackend.setUniform rounds int/ivec/uint uniforms via Math.round, cano
       'precision highp float;',
       'precision highp int;',
       'uniform int seed;',
+      'uniform int mode;',
+      'uniform int frame;',
       'uniform ivec2 tile;',
       'uniform uint mask;',
       'uniform float gain;',
       'out vec4 fragColor;',
-      'void main() { fragColor = vec4(float(seed), float(tile.x), float(mask), gain); }',
+      'void main() { fragColor = vec4(float(seed + mode + frame), float(tile.x), float(mask), gain); }',
     ].join('\n'),
   })
   const { material, uniformSizes, uniformTypes } = prog
@@ -99,6 +101,9 @@ test('ThreeBackend.setUniform rounds int/ivec/uint uniforms via Math.round, cano
   backend.setUniform(material, 'seed', -16777215, uniformSizes, uniformTypes)
   assert.equal(material.uniforms.seed.value, -16777215)
 
+  backend.setUniform(material, 'frame', 16777216, uniformSizes, uniformTypes)
+  assert.equal(material.uniforms.frame.value, 16777216)
+
   backend.setUniform(material, 'tile', [-2.5, 2.5], uniformSizes, uniformTypes)
   assert.deepEqual(material.uniforms.tile.value, [-2, 3])
 
@@ -109,22 +114,34 @@ test('ThreeBackend.setUniform rounds int/ivec/uint uniforms via Math.round, cano
   backend.setUniform(material, 'seed', 2.9, uniformSizes, uniformTypes, true)
   assert.equal(material.uniforms.seed.value, 2)
 
-  // Float uniforms canonicalize -0 to +0 without rounding fractional values.
+  // Float uniforms pass -0 through unchanged without rounding.
   backend.setUniform(material, 'gain', -0, uniformSizes, uniformTypes)
-  assert.equal(Object.is(material.uniforms.gain.value, 0), true)
+  assert.equal(Object.is(material.uniforms.gain.value, -0), true)
   backend.setUniform(material, 'gain', 2.5, uniformSizes, uniformTypes)
   assert.equal(material.uniforms.gain.value, 2.5)
 
-  for (const bad of [16777216, -16777216, 16777215.5, -16777215.6, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
-    assert.throws(
-      () => backend.setUniform(material, 'seed', bad, uniformSizes, uniformTypes),
-      /2\^24|finite|integer/i,
-      `expected rejection for seed=${bad}`,
-    )
+  // bindMaterial derives legacy 1.x truncation from state.graph.shaders with legacyRound exception.
+  const pass = {
+    id: 'pass0',
+    program: 'int-prog',
+    uniforms: { seed: 2.9, mode: 2.9 },
+    uniformSpecs: {
+      seed: { type: 'int' },
+      mode: { type: 'int', legacyRound: true },
+    },
   }
+  backend.bindMaterial(pass, { graph: {}, globalUniforms: { frame: 16777220 } })
+  assert.equal(material.uniforms.seed.value, 3)
+  assert.equal(material.uniforms.mode.value, 3)
+  assert.equal(material.uniforms.frame.value, 16777220)
+
+  backend.bindMaterial(pass, { graph: { shaders: '1.0' }, globalUniforms: { frame: 4.9 } })
+  assert.equal(material.uniforms.seed.value, 2)
+  assert.equal(material.uniforms.mode.value, 3)
+  assert.equal(material.uniforms.frame.value, 4)
 })
 
-test('ThreeBackend.packUniformsWithLayout packs int/i32, uint/u32, and canonicalized float slots', () => {
+test('ThreeBackend.packUniformsWithLayout packs int/i32, uint/u32, and float slots without draw-time throws', () => {
   const backend = new ThreeBackend(makeMockRenderer())
   const layout = {
     count: { slot: 0, components: 'x', type: 'int' },
@@ -141,17 +158,10 @@ test('ThreeBackend.packUniformsWithLayout packs int/i32, uint/u32, and canonical
   assert.equal(view.getInt32(0, true), 3)
   assert.equal(view.getInt32(4, true), -2)
   assert.equal(view.getUint32(8, true), 8)
-  // Float slot must hold +0 (0x00000000), never -0 (0x80000000).
-  assert.equal(view.getUint32(12, true), 0)
+  assert.equal(Object.is(view.getFloat32(12, true), -0), true)
   assert.equal(view.getInt32(16, true), 0)
   assert.equal(view.getInt32(20, true), 4)
 
-  assert.throws(
-    () => backend.packUniformsWithLayout({ count: 16777216 }, layout),
-    /2\^24|integer/i,
-  )
-  assert.throws(
-    () => backend.packUniformsWithLayout({ count: 16777215.5 }, layout),
-    /2\^24|integer/i,
-  )
+  const large = backend.packUniformsWithLayout({ count: 16777216 }, layout)
+  assert.equal(new DataView(large.buffer, large.byteOffset, large.byteLength).getInt32(0, true), 16777216)
 })
