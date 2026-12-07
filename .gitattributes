@@ -1,1 +1,5 @@
+# Every checkout keeps LF: the kit gates compare committed bytes with rebuilt
+# bytes, so a host with core.autocrlf=true must not rewrite the working tree.
+* text=auto eol=lf
+
 vendor/stable-core.patch text eol=lf
