@@ -8,6 +8,50 @@
 //
 // `core` is the evaluated noisemaker-shaders-core ESM (registerEffect/registerOp/… exports).
 
+export const PORTABLE_FORMAT = 'noisemaker-portable-effect'
+export const PORTABLE_VERSION = 2
+
+const PIPELINE_INPUTS = [
+  'inputTex', 'inputTex3d', 'inputGeo',
+  'inputXyz', 'inputVel', 'inputRgba',
+  'selfTex', 'feedback', 'src',
+  'o0', 'o1', 'o2', 'o3', 'o4', 'o5', 'o6', 'o7',
+]
+
+function buildOpArgs (core, ns, func, globals, allChoices) {
+  return Object.entries(globals || {}).map(([key, spec]) => {
+    let enumPath = spec.enum || spec.enumPath
+    if (spec.choices && !enumPath) {
+      enumPath = `${ns}.${func}.${key}`
+      allChoices[ns] = allChoices[ns] || {}
+      allChoices[ns][func] = allChoices[ns][func] || {}
+      allChoices[ns][func][key] = allChoices[ns][func][key] || {}
+      for (const [nm, val] of Object.entries(spec.choices)) {
+        if (typeof nm === 'string' && nm.endsWith(':')) continue
+        allChoices[ns][func][key][nm] = { type: 'Number', value: val }
+        const san = core.sanitizeEnumName ? core.sanitizeEnumName(nm) : nm
+        if (san && san !== nm) allChoices[ns][func][key][san] = { type: 'Number', value: val }
+      }
+    }
+    const arg = {
+      name: key,
+      type: spec.type === 'vec4' ? 'color' : spec.type,
+      default: spec.default,
+      enum: enumPath,
+      enumPath,
+      min: spec.min,
+      max: spec.max,
+      uniform: spec.uniform,
+      choices: spec.choices,
+    }
+    if (spec.inheritsSeed !== undefined) arg.inheritsSeed = spec.inheritsSeed
+    if (spec.unset !== undefined) arg.unset = spec.unset
+    if (spec.displayOrder !== undefined) arg.displayOrder = spec.displayOrder
+    if (spec.ui !== undefined) arg.ui = spec.ui
+    return arg
+  })
+}
+
 /** Check if a `search user` program can call `name()` as an effect. Keywords,
  * surface references (o1, s1, vol2, ...) and the calls that the parser turns
  * into other nodes (osc, midi, audio, read, read3d, from) cannot be called. */
@@ -47,32 +91,7 @@ export async function registerEffectInstance (core, ns, eff, instance, allChoice
   core.registerEffect(`${ns}/${eff}`, instance)
   core.registerEffect(`${ns}.${eff}`, instance)
 
-  const args = Object.entries(instance.globals || {}).map(([key, spec]) => {
-    let enumPath = spec.enum || spec.enumPath
-    if (spec.choices && !enumPath) {
-      enumPath = `${ns}.${func}.${key}`
-      allChoices[ns] = allChoices[ns] || {}
-      allChoices[ns][func] = allChoices[ns][func] || {}
-      allChoices[ns][func][key] = allChoices[ns][func][key] || {}
-      for (const [nm, val] of Object.entries(spec.choices)) {
-        if (typeof nm === 'string' && nm.endsWith(':')) continue
-        allChoices[ns][func][key][nm] = { type: 'Number', value: val }
-        const san = core.sanitizeEnumName ? core.sanitizeEnumName(nm) : nm
-        if (san && san !== nm) allChoices[ns][func][key][san] = { type: 'Number', value: val }
-      }
-    }
-    return {
-      name: key,
-      type: spec.type === 'vec4' ? 'color' : spec.type,
-      default: spec.default,
-      enum: enumPath,
-      enumPath,
-      min: spec.min,
-      max: spec.max,
-      uniform: spec.uniform,
-      choices: spec.choices,
-    }
-  })
+  const args = buildOpArgs(core, ns, func, instance.globals, allChoices)
   // NOTE: the served engine bundle enforces the parameter-alias retirement (upstream a1a3fa2):
   // its CanvasRenderer.registerPortableEffect fails any definition carrying paramAliases with
   // "paramAliases is no longer supported", so this adapter accepts CANONICAL param names only
@@ -99,8 +118,10 @@ export async function registerEffectInstance (core, ns, eff, instance, allChoice
     runtimeRegistrar.call(null, { namespace: ns, name: eff, instance })
   }
 
-  const isStarter = !((instance.passes || []).some((p) =>
-    p.inputs && Object.values(p.inputs).some((v) => ['inputTex', 'inputTex3d', 'src', 'o0', 'o1'].includes(v))))
+  const isStarter = typeof instance.starter === 'boolean'
+    ? instance.starter
+    : !((instance.passes || []).some((p) =>
+      p.inputs && Object.values(p.inputs).some((v) => PIPELINE_INPUTS.includes(v))))
   if (isStarter && core.registerStarterOps) core.registerStarterOps([`${ns}.${func}`])
 
   if (instance.enums && core.mergeIntoEnums) await core.mergeIntoEnums(instance.enums)
@@ -128,7 +149,33 @@ export async function registerPortableEffect (core, definition) {
   const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value)
   const fail = (message) => { throw new Error(`Portable effect: ${message}`) }
   if (!isRecord(definition)) fail('expected a definition object')
-  const { namespace, passes, shaders, globals, starter } = definition
+  // Enforce Portable format and version fail-closed before mutating any registry.
+  if (typeof core.normalizePortableDefinition === 'function') {
+    const normalized = core.normalizePortableDefinition(definition, { loadedShaders: true })
+    if (normalized?.diagnostics?.length > 0) {
+      const error = new Error(`Portable effect: ${normalized.diagnostics.map((entry) => entry.code === 'invalid-declaration' || !entry.path
+        ? entry.message : `${entry.message} (${entry.path})`).join('; ')}`)
+      error.diagnostics = normalized.diagnostics
+      throw error
+    }
+    if (normalized?.definition) definition = normalized.definition
+  } else {
+    if (definition.format !== undefined && definition.format !== PORTABLE_FORMAT) {
+      fail(`unsupported Portable format ${definition.format}; expected ${PORTABLE_FORMAT}`)
+    }
+    if (definition.format === PORTABLE_FORMAT && definition.version !== PORTABLE_VERSION) {
+      fail(`unsupported Portable format version ${definition.version}; supported version is ${PORTABLE_VERSION}`)
+    }
+    if (definition.format === undefined && definition.version !== undefined && definition.version !== PORTABLE_VERSION) {
+      fail(`unsupported Portable format version ${definition.version}; supported version is ${PORTABLE_VERSION}`)
+    }
+  }
+  const { namespace, shaders, globals, starter } = definition
+  const passes = Array.isArray(definition.passes)
+    ? definition.passes
+    : (definition.format === PORTABLE_FORMAT && isRecord(definition.passes)
+      ? Object.entries(definition.passes).map(([name, pass]) => (isRecord(pass) ? { name, ...pass } : pass))
+      : definition.passes)
   const func = definition.func ?? definition.name
   if (typeof func !== 'string' || !(core.isValidIdentifier ? core.isValidIdentifier(func) : /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(func))) {
     fail('func must be a DSL identifier')
@@ -185,19 +232,23 @@ export async function registerPortableEffect (core, definition) {
       fail(`choices for ${key} must map names to ${spec.type === 'string' ? 'strings' : 'numbers'} or null`)
     }
   }
-  // The served bundle fails ANY paramAliases outright (it enforces the retirement from
-  // upstream a1a3fa2), so the adapter mirrors that contract with the bundle's exact message.
-  if (definition.paramAliases !== undefined) fail('paramAliases is no longer supported')
-  for (const field of ['outputTex', 'outputXyz', 'outputVel', 'outputRgba']) {
+  // Under 1.x bundles (without normalizePortableDefinition), paramAliases are retired on Portable
+  // definitions; on 2.x bundles, normalizePortableDefinition owns the admission rule.
+  if (typeof core.normalizePortableDefinition !== 'function' && definition.paramAliases !== undefined) {
+    fail('paramAliases is no longer supported')
+  }
+  for (const field of ['outputTex', 'outputTex3d', 'outputGeo', 'outputXyz', 'outputVel', 'outputRgba']) {
     if (definition[field] !== undefined && !hasSource(definition[field])) fail(`${field} must be a nonempty texture name`)
   }
   if (core.getEffect(`user.${func}`) || core.getEffect(`user/${func}`)) fail(`user.${func} is already registered`)
 
-  const instance = new core.Effect({ ...definition, func, namespace: 'user' })
+  const instance = new core.Effect({ ...definition, passes, func, namespace: 'user' })
   instance.shaders = shaders
-  const pipelineInputs = ['inputTex', 'inputTex3d', 'inputGeo', 'inputXyz', 'inputVel', 'inputRgba', 'src', 'o0', 'o1', 'o2', 'o3', 'o4', 'o5', 'o6', 'o7']
+  for (const field of ['cooperatingGroups', 'tiling', 'tilingReason', 'samplingRadius', 'loopLevel', 'includes', 'outputTex3d', 'outputGeo']) {
+    if (definition[field] !== undefined && instance[field] === undefined) instance[field] = definition[field]
+  }
   instance.starter = starter ?? !passes.some((pass) =>
-    Object.values(pass.inputs || {}).some((input) => pipelineInputs.includes(input)))
+    Object.values(pass.inputs || {}).some((input) => PIPELINE_INPUTS.includes(input)))
   const effect = { namespace: 'user', name: func, instance }
 
   // Portable effects belong to user.*; preserve a built-in's bare lookup. Registration goes
@@ -212,32 +263,7 @@ export async function registerPortableEffect (core, definition) {
       choices = runtimeRegistrar.call(null, effect)
     } else {
       const allChoices = {}
-      const args = Object.entries(instance.globals || {}).map(([key, spec]) => {
-        let enumPath = spec.enum || spec.enumPath
-        if (spec.choices && !enumPath) {
-          enumPath = `user.${func}.${key}`
-          allChoices.user = allChoices.user || {}
-          allChoices.user[func] = allChoices.user[func] || {}
-          allChoices.user[func][key] = allChoices.user[func][key] || {}
-          for (const [nm, val] of Object.entries(spec.choices)) {
-            if (typeof nm === 'string' && nm.endsWith(':')) continue
-            allChoices.user[func][key][nm] = { type: 'Number', value: val }
-            const san = core.sanitizeEnumName ? core.sanitizeEnumName(nm) : nm
-            if (san && san !== nm) allChoices.user[func][key][san] = { type: 'Number', value: val }
-          }
-        }
-        return {
-          name: key,
-          type: spec.type === 'vec4' ? 'color' : spec.type,
-          default: spec.default,
-          enum: enumPath,
-          enumPath,
-          min: spec.min,
-          max: spec.max,
-          uniform: spec.uniform,
-          choices: spec.choices,
-        }
-      })
+      const args = buildOpArgs(core, 'user', func, instance.globals, allChoices)
       core.registerEffect(func, instance)
       core.registerEffect(`user.${func}`, instance)
       core.registerEffect(`user/${func}`, instance)
