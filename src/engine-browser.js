@@ -10,6 +10,7 @@
 // resolve to the same URL, so the effect registry is shared.
 import * as core from '../vendor/noisemaker/noisemaker-shaders-core.esm.js'
 import { bootCore, registerEffectInstance, finalizeEnums, registerPortableEffect } from './effects/register-effect.js'
+import { compileDslForHost } from './runtime/shaders-pragma.js'
 
 export const {
   Backend,
@@ -49,6 +50,15 @@ async function getManifest () {
 export async function loadEffectsForDsl (dsl) {
   const ids = extractEffectNamesFromDsl(dsl, await getManifest()).map((e) => e.effectId)
   await loadEffects(ids)
+}
+
+export async function compileDsl (dsl, options = {}) {
+  return compileDslForHost(core, dsl, {
+    loadEffectsForDsl,
+    legacyShadersOrigin: options.legacyShadersOrigin ?? null,
+    legacyShadersProvider: options.legacyShadersProvider ?? null,
+    legacyEditions: options.legacyEditions ?? null,
+  })
 }
 
 export async function loadEffects (ids) {

@@ -15,7 +15,7 @@
  * explicit compile() revives it, and a failed revive keeps it disposed.
  */
 import * as THREE from 'three'
-import { compileGraph, loadEffectsForDsl, registerPortableEffectInstance } from '../engine-browser.js'
+import { compileDsl, registerPortableEffectInstance } from '../engine-browser.js'
 import { createThreePipeline } from '../runtime/create-three-pipeline.js'
 
 // How long a lost WebGL context waits for the browser's restore event before
@@ -45,6 +45,9 @@ export class NoisemakerCanvas {
     this._compileQueue = null
     this._onContextLost = opts.onContextLost
     this._onContextRestored = opts.onContextRestored
+    this._legacyShadersOrigin = opts.legacyShadersOrigin ?? null
+    this._legacyShadersProvider = opts.legacyShadersProvider ?? null
+    this._legacyEditions = new Map()
     this._attachContextLossHandlers(canvas)
   }
 
@@ -229,9 +232,12 @@ export class NoisemakerCanvas {
         await this._replaceLostCanvas()
       }
       if (generation !== this._lifecycleGeneration) return null
-      await loadEffectsForDsl(dsl)
+      graph = await compileDsl(dsl, {
+        legacyShadersOrigin: this._legacyShadersOrigin,
+        legacyShadersProvider: this._legacyShadersProvider,
+        legacyEditions: this._legacyEditions,
+      })
       if (generation !== this._lifecycleGeneration) return null
-      graph = compileGraph(dsl)
       pipeline = await createThreePipeline(graph, {
         renderer: this.renderer,
         width: this.width,

@@ -8,7 +8,7 @@
  * `material.map = nmTex.texture` once and it stays valid across ping-pong frames.
  */
 import * as THREE from 'three'
-import { compileGraph, loadEffectsForDsl } from '../engine-browser.js'
+import { compileDsl } from '../engine-browser.js'
 import { createThreePipeline } from '../runtime/create-three-pipeline.js'
 
 export class NoisemakerTexture {
@@ -18,6 +18,9 @@ export class NoisemakerTexture {
     this.height = opts.height ?? 256
     this.pipeline = null
     this._lifecycleGeneration = 0
+    this._legacyShadersOrigin = opts.legacyShadersOrigin ?? null
+    this._legacyShadersProvider = opts.legacyShadersProvider ?? null
+    this._legacyEditions = new Map()
     // Stable output the pipeline result is blitted into each frame.
     this.outputRT = new THREE.WebGLRenderTarget(this.width, this.height, {
       type: THREE.HalfFloatType,
@@ -38,9 +41,12 @@ export class NoisemakerTexture {
     let graph
     let pipeline
     try {
-      await loadEffectsForDsl(dsl)
+      graph = await compileDsl(dsl, {
+        legacyShadersOrigin: this._legacyShadersOrigin,
+        legacyShadersProvider: this._legacyShadersProvider,
+        legacyEditions: this._legacyEditions,
+      })
       if (generation !== this._lifecycleGeneration) return null
-      graph = compileGraph(dsl)
       pipeline = await createThreePipeline(graph, {
         renderer: this.renderer,
         width: this.width,

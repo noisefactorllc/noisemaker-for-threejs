@@ -14,7 +14,7 @@
  * The program runs offscreen (presentToScreen:false) and its result is blitted into the
  * composer's writeBuffer (or the screen when `renderToScreen`).
  */
-import { compileGraph, loadEffectsForDsl } from '../engine-browser.js'
+import { compileDsl } from '../engine-browser.js'
 import { createThreePipeline } from '../runtime/create-three-pipeline.js'
 
 // Implements three's Pass interface by duck-typing (EffectComposer reads
@@ -40,6 +40,9 @@ export class NoisemakerPass {
     this.pipeline = null
     this.graph = null
     this._lifecycleGeneration = 0
+    this._legacyShadersOrigin = opts.legacyShadersOrigin ?? null
+    this._legacyShadersProvider = opts.legacyShadersProvider ?? null
+    this._legacyEditions = new Map()
     this._elapsed = 0
     this.needsSwap = true
   }
@@ -49,9 +52,12 @@ export class NoisemakerPass {
     let graph
     let pipeline
     try {
-      await loadEffectsForDsl(dsl)
+      graph = await compileDsl(dsl, {
+        legacyShadersOrigin: this._legacyShadersOrigin,
+        legacyShadersProvider: this._legacyShadersProvider,
+        legacyEditions: this._legacyEditions,
+      })
       if (generation !== this._lifecycleGeneration) return null
-      graph = compileGraph(dsl)
       pipeline = await createThreePipeline(graph, {
         renderer: this.renderer,
         width: this.width,
