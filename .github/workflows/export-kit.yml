@@ -14,6 +14,12 @@ name: Export kit
 
 on:
   workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit SHA to release from 2.x (40-hex; unused on main)"
+        required: false
+        default: ""
+        type: string
   schedule:
     - cron: '13 8 * * 1'
   push:
@@ -635,6 +641,84 @@ jobs:
             --ref main \
             -f kit=threejs \
             -f sha=${{ github.sha }}
+
+  dispatch-2x:
+    needs: [parity-windows-programs-verify, parity, parity-windows-programs-0of6, parity-windows-programs-1of6, parity-windows-programs-2of6, parity-windows-programs-3of6, parity-windows-programs-4of6, parity-windows-programs-5of12, parity-windows-programs-11of24, parity-windows-programs-23of48, parity-windows-programs-octaveWarp, parity-windows-programs-47of48-no-octaveWarp, parity-windows-stateful, parity-windows-corpus, parity-windows-consumer, parity-consumer]
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/2.x'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate 2.x export-kit release request
+        env:
+          SHA: ${{ inputs.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::sha must be a 40-hex commit SHA (got: $SHA)"
+            exit 1
+          fi
+          if [ "$SHA" != "$HEAD_SHA" ]; then
+            echo "::error::sha ($SHA) must match the checked-out 2.x HEAD ($HEAD_SHA) verified by the parity jobs"
+            exit 1
+          fi
+          git fetch --no-tags origin 2.x
+          if ! git merge-base --is-ancestor "$SHA" refs/remotes/origin/2.x; then
+            echo "::error::sha $SHA is not on refs/heads/2.x"
+            exit 1
+          fi
+          series="$(node -e "const fs = require('node:fs'); console.log(JSON.parse(fs.readFileSync('export-kit/kit.config.json', 'utf8')).series)")"
+          if [ "$series" != "2.0" ]; then
+            echo "::error::export-kit/kit.config.json series must be 2.0 (got: $series)"
+            exit 1
+          fi
+          existing="$(git ls-remote --tags origin 'refs/tags/kit-threejs-v2.0.*' | awk -v want="$SHA" '$1 == want { print $2 }')"
+          if [ -n "$existing" ]; then
+            echo "::error::$SHA already carries a 2.0 kit tag ($existing); refusing duplicate dispatch"
+            exit 1
+          fi
+
+      - name: Check the release dispatch configuration
+        env:
+          RELEASE_REPOSITORY: ${{ secrets.RELEASE_REPOSITORY }}
+          EXPORT_KIT_RELEASE_WORKFLOW: ${{ secrets.EXPORT_KIT_RELEASE_WORKFLOW }}
+        run: |
+          missing=""
+          [ -n "$RELEASE_REPOSITORY" ] || missing="$missing RELEASE_REPOSITORY"
+          [ -n "$EXPORT_KIT_RELEASE_WORKFLOW" ] || missing="$missing EXPORT_KIT_RELEASE_WORKFLOW"
+          if [ -n "$missing" ]; then
+            echo "::error::The release dispatch is not configured. Empty or unset secret(s):$missing"
+            exit 1
+          fi
+
+      - name: Mint release-dispatch token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1 # v3.2.0
+        with:
+          app-id: 2959521
+          private-key: ${{ secrets.EHSRE_APP_PRIVATE_KEY }}
+          owner: noisefactorllc
+          repositories: ${{ secrets.RELEASE_REPOSITORY }}
+
+      - name: Dispatch the 2.0 export-kit release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_REPOSITORY: ${{ secrets.RELEASE_REPOSITORY }}
+          EXPORT_KIT_RELEASE_WORKFLOW: ${{ secrets.EXPORT_KIT_RELEASE_WORKFLOW }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          gh workflow run "$EXPORT_KIT_RELEASE_WORKFLOW" \
+            --repo "$GITHUB_REPOSITORY_OWNER/$RELEASE_REPOSITORY" \
+            --ref main \
+            -f kit=threejs \
+            -f sha="$SHA" \
+            -f series=2.0
 
   parity-windows-served-kit:
     needs: dispatch

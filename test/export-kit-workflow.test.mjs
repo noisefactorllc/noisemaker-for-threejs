@@ -98,3 +98,16 @@ test('the kit dispatch waits for the parity job', () => {
   assert.ok(needs, 'dispatch has no needs list')
   assert.ok(needs[1].split(',').map((name) => name.trim()).includes('parity'), 'dispatch must need parity')
 })
+
+test('the 2.x kit dispatch waits for parity and every installed-package consumer gate', () => {
+  const all = jobs()
+  const needsMatch = /needs:\s*\[([^\]]+)\]/.exec(all['dispatch-2x'].join('\n'))
+  assert.ok(needsMatch, 'dispatch-2x has no needs list')
+  const needs = needsMatch[1].split(',').map((name) => name.trim())
+  assert.ok(needs.includes('parity'), 'dispatch-2x must need parity')
+  const consumerJobs = Object.entries(all)
+    .filter(([, body]) => body.some((line) => line.includes('parity/installed-consumer.mjs')))
+    .map(([name]) => name)
+  assert.ok(consumerJobs.length >= 2, `consumer jobs: ${consumerJobs}`)
+  for (const name of consumerJobs) assert.ok(needs.includes(name), `dispatch-2x must need ${name}`)
+})

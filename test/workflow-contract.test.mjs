@@ -43,6 +43,12 @@ const TEST_JOBS = {
 const RELEASE_JOBS = {
   'export-kit.yml': ['dispatch', 'parity-windows-served-kit', 'parity-served-kit']
 }
+// Manual-only 2.x export-kit dispatch jobs: never triggered by push or schedule,
+// gated on refs/heads/2.x + workflow_dispatch + full parity gates, and pinned
+// to series=2.0.
+const MANUAL_2X_DISPATCH_JOBS = {
+  'export-kit.yml': ['dispatch-2x']
+}
 
 const MAIN_ONLY_CONDITIONS = [
   /github\.ref\s*==\s*'refs\/heads\/main'/,
@@ -176,8 +182,23 @@ for (const [name, names] of Object.entries(RELEASE_JOBS)) {
   })
 }
 
+test('manual 2.x export-kit dispatch jobs run only on 2.x workflow_dispatch', () => {
+  for (const [name, names] of Object.entries(MANUAL_2X_DISPATCH_JOBS)) {
+    const all = jobs(name)
+    const text = readFileSync(new URL(name, WORKFLOWS), 'utf8')
+    for (const job of names) {
+      assert.ok(job in all, `${name} has no job ${job}`)
+      const condition = all[job]
+      assert.ok(!condition.includes('||'), `${name} job ${job} condition has alternative: ${condition}`)
+      assert.match(condition, /github\.event_name\s*==\s*'workflow_dispatch'/)
+      assert.match(condition, /github\.ref\s*==\s*'refs\/heads\/2\.x'/)
+      assert.ok(text.includes('-f series=2.0'), `${name} job ${job} dispatches series 2.0`)
+    }
+  }
+})
+
 test('the contract reader finds every workflow trigger and job', () => {
-  for (const [name, names] of [...Object.entries(TEST_JOBS), ...Object.entries(RELEASE_JOBS)]) {
+  for (const [name, names] of [...Object.entries(TEST_JOBS), ...Object.entries(RELEASE_JOBS), ...Object.entries(MANUAL_2X_DISPATCH_JOBS)]) {
     assert.ok(Object.keys(triggers(name)).length, `no triggers read from ${name}`)
     const all = jobs(name)
     assert.ok(Object.keys(all).length, `no jobs read from ${name}`)
@@ -185,4 +206,5 @@ test('the contract reader finds every workflow trigger and job', () => {
   }
   assert.ok('push' in triggers('export-kit.yml'))
   assert.ok('dispatch' in jobs('export-kit.yml'))
+  assert.ok('dispatch-2x' in jobs('export-kit.yml'))
 })
