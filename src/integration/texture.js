@@ -93,6 +93,26 @@ export class NoisemakerTexture {
     return { width: this.width, height: this.height, data }
   }
 
+  /** State key for one named resource of a keyed (`_id:`) element, or null. */
+  keyOf(elementId, name) {
+    const keys = this.pipeline?.graph?.elementKeys
+    if (!keys || !Object.hasOwn(keys, elementId)) return null
+    const state = keys[elementId]?.state
+    return state && Object.hasOwn(state, name) ? state[name] : null
+  }
+
+  /** Own state keys for one compiled step index (`step.temp`), or null. */
+  stateKeysOf(stepIndex) {
+    const keys = this.pipeline?.graph?.stepStateKeys
+    if (!keys || !Object.hasOwn(keys, stepIndex)) return null
+    return { ...keys[stepIndex].state }
+  }
+
+  /** Move live state from one key to another in the running pipeline. */
+  moveState(fromKey, toKey) {
+    return this.pipeline?.moveState?.(fromKey, toKey) ?? false
+  }
+
   dispose() {
     this._lifecycleGeneration++
     const pipeline = this.pipeline

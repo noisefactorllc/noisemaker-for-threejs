@@ -87,12 +87,18 @@ export class NoisemakerPass {
   }
 
   // External-source inputs are wired by the expander as `<externalTexture>_step_<N>`
-  // (e.g. media's `imageTex_step_0`). Those are the ids the host must bind each frame.
+  // (e.g. media's `imageTex_step_0`) or `<key>_<externalTexture>` for an element with
+  // `_id:`, and enumerated in `graph.mediaSteps`. Those are the ids the host binds each frame.
   static detectSourceIds(graph) {
     const ids = new Set()
+    for (const step of graph?.mediaSteps || []) {
+      if (typeof step?.textureId === 'string' && step.textureId) ids.add(step.textureId)
+    }
     for (const pass of graph?.passes || []) {
       for (const texId of Object.values(pass.inputs || {})) {
-        if (typeof texId === 'string' && /_step_\d+$/.test(texId)) ids.add(texId)
+        if (typeof texId === 'string' && (/_step_\d+$/.test(texId) || /^id_.+_imageTex$/.test(texId))) {
+          ids.add(texId)
+        }
       }
     }
     return [...ids]
@@ -122,6 +128,26 @@ export class NoisemakerPass {
     this.pipeline.render(t)
     const out = this.pipeline.backend.getPresentedTexture()
     this.pipeline.backend.blitToTarget(out, this.renderToScreen ? null : writeBuffer)
+  }
+
+  /** State key for one named resource of a keyed (`_id:`) element, or null. */
+  keyOf(elementId, name) {
+    const keys = this.pipeline?.graph?.elementKeys
+    if (!keys || !Object.hasOwn(keys, elementId)) return null
+    const state = keys[elementId]?.state
+    return state && Object.hasOwn(state, name) ? state[name] : null
+  }
+
+  /** Own state keys for one compiled step index (`step.temp`), or null. */
+  stateKeysOf(stepIndex) {
+    const keys = this.pipeline?.graph?.stepStateKeys
+    if (!keys || !Object.hasOwn(keys, stepIndex)) return null
+    return { ...keys[stepIndex].state }
+  }
+
+  /** Move live state from one key to another in the running pipeline. */
+  moveState(fromKey, toKey) {
+    return this.pipeline?.moveState?.(fromKey, toKey) ?? false
   }
 
   dispose() {

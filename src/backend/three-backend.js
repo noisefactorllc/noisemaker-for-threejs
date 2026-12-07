@@ -77,10 +77,14 @@ function fitVec(value, comps) {
 // `vec4 data[]` array, so we drive the binding by hand on the GL context three owns.
 const UBO_COMPONENT_OFFSET = { x: 0, y: 4, z: 8, w: 12 }
 
-// media()'s image input, `imageTex_step_<N>`. media() samples it top row first, the
-// way the reference engine's media upload passes it (flipY: false), so an upload to it
-// with no flipY option keeps the image upright. Every other upload defaults to flipY.
-const MEDIA_INPUT_ID = /^imageTex_step_\d+$/
+// media()'s image input: `imageTex_step_<N>` (unkeyed) or `id_<key>@<op>_imageTex`
+// (keyed by `_id:`). media() samples it top row first, the way the reference engine's
+// media upload passes it (flipY: false), so an upload to it with no flipY option keeps
+// the image upright. Every other upload defaults to flipY.
+const MEDIA_INPUT_ID = /^(?:imageTex_step_\d+|id_.+_imageTex)$/
+
+// Scope suffix added by the expander (`_chain_N` or element-id `_id_<key>@<op>`).
+const UNSCOPED_STATE_SUFFIX = /(?:_chain_\d+|_id_.+)$/
 
 // A THREE.Texture keeps its bottom row first (uv v = 0 at the bottom, as three draws it
 // on a mesh). Bound to media()'s input, it is copied top row first once per frame, so
@@ -454,9 +458,10 @@ export class ThreeBackend extends Backend {
       const scoped = this.textures.get(texId)
       if (scoped) return scoped.texture
       // Externally-uploaded surfaces (mesh data) register under the UNSCOPED id, but the
-      // expander hands passes chain-scoped ids (e.g. global_mesh0_positions_chain_0). Strip
-      // the scope suffix to find them (mirrors the reference webgl2 mesh-input lookup).
-      const unscoped = texId.replace(/_chain_\d+$/, '')
+      // expander hands passes chain- or element-id-scoped ids (e.g.
+      // global_mesh0_positions_chain_0 or global_mesh0_positions_id_...@render.meshLoader).
+      // Strip the scope suffix to find them (mirrors the reference webgl2 lookup).
+      const unscoped = texId.replace(UNSCOPED_STATE_SUFFIX, '')
       if (unscoped !== texId) {
         const u = this.textures.get(unscoped)
         if (u) return u.texture
@@ -832,7 +837,7 @@ export class ThreeBackend extends Backend {
         const stateInputId = pass.inputs.xyzTex || pass.inputs.inputTex
         if (stateInputId) {
           const g = this.parseGlobalName(stateInputId)
-          refTex = g ? state.surfaces?.[g] : this.textures.get(stateInputId)
+          refTex = g ? (state.surfaces?.[g] || this.textures.get(stateInputId)) : this.textures.get(stateInputId)
         }
       } else {
         const outId = pass.outputs?.color ?? Object.values(pass.outputs || {})[0]
@@ -901,6 +906,23 @@ export class ThreeBackend extends Backend {
     this.renderer.setRenderTarget(dst.target)
     this.renderer.render(this.scene, this.camera)
     this.renderer.setRenderTarget(null)
+  }
+
+  // Move a texture record to a new key (mirrors reference webgl2.moveTexture),
+  // updating media top-down copy metadata when the target key changes kind.
+  moveTexture(fromId, toId) {
+    const info = this.textures.get(fromId)
+    if (!info || fromId === toId) return false
+    if (this.textures.has(toId)) this.destroyTexture(toId)
+    const mediaTopDown = Boolean(info.external && !info.externalGL && MEDIA_INPUT_ID.test(toId))
+    if (info.topDownTarget && !mediaTopDown) {
+      info.topDownTarget.dispose()
+      info.topDownTarget = null
+    }
+    info.mediaTopDown = mediaTopDown
+    this.textures.set(toId, info)
+    this.textures.delete(fromId)
+    return true
   }
 
   // Bind an already-resident GPU texture (e.g. an EffectComposer readBuffer, or a
@@ -1097,11 +1119,11 @@ export class ThreeBackend extends Backend {
     return { success: true, vertexCount }
   }
 
-  // Look up a (possibly chain-scoped / externally-uploaded) texture's info for sizing.
+  // Look up a (possibly chain- or element-id-scoped / externally-uploaded) texture's info for sizing.
   resolveMeshTexInfo(texId, state) {
     let info = this.textures.get(texId)
     if (info) return info
-    const unscoped = texId.replace(/_chain_\d+$/, '')
+    const unscoped = texId.replace(UNSCOPED_STATE_SUFFIX, '')
     if (unscoped !== texId && (info = this.textures.get(unscoped))) return info
     const g = this.parseGlobalName(texId)
     if (g && state.surfaces?.[g]) return state.surfaces[g]
