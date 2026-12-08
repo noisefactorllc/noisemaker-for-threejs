@@ -146,4 +146,21 @@ test('registerEffectInstance honors explicit starter flag, full pipeline inputs,
     passes: [{ program: 'main', inputs: {}, outputs: { color: 'outputTex' } }],
   }, allChoices)
   assert.equal(core.starters.has('filter.explicitNonStarter'), false)
+
+  // Private feedback resources (selfTex, feedback) are not incoming pipeline inputs:
+  // admitted Portable v2 feedback-only generators remain starters unless starter: false is explicit.
+  for (const [idx, texRef] of ['selfTex', 'feedback'].entries()) {
+    const genName = `fbGen${idx}`
+    await registerPortableEffect(core, portableV2(genName, {
+      passes: { main: { program: 'main', inputs: { s: texRef }, outputs: { fragColor: 'outputTex' } } },
+    }))
+    assert.equal(core.starters.has(`user.${genName}`), true)
+
+    const nonStarterName = `fbNonStarter${idx}`
+    await registerPortableEffect(core, portableV2(nonStarterName, {
+      starter: false,
+      passes: { main: { program: 'main', inputs: { s: texRef }, outputs: { fragColor: 'outputTex' } } },
+    }))
+    assert.equal(core.starters.has(`user.${nonStarterName}`), false)
+  }
 })
