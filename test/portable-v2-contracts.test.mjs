@@ -43,13 +43,13 @@ function portableV2(func, overrides = {}) {
     func,
     globals: {
       seed: { type: 'int', default: 1, inheritsSeed: true },
-      tex: { type: 'surface', default: 'none', unset: 'transparent', ui: { category: 'input' } },
+      tex: { type: 'surface', default: 'none', unset: 'black', ui: { category: 'input', control: 'surface' } },
       mode: { type: 'int', default: 0, displayOrder: ['b', 'a'], choices: { a: 0, b: 1 } },
     },
-    tiling: 'supported',
+    tiling: 'exact',
     samplingRadius: 0,
-    loopLevel: 'frame',
-    cooperatingGroups: [{ group: 'particle', role: 'emitter', resources: ['global_xyz'] }],
+    loopLevel: 'exact',
+    cooperatingGroups: [{ group: 'particle', role: 'owner', resources: { global_xyz: 'write' } }],
     includes: ['shared/hash.glsl'],
     passes: {
       main: { program: 'main', inputs: {}, outputs: { fragColor: 'outputTex' } },
@@ -90,9 +90,9 @@ test('registerPortableEffect accepts Portable v2 object-keyed passes and preserv
   assert.equal(core.getEffect('user.portableV2Effect'), effect.instance)
   assert.equal(Array.isArray(effect.instance.passes), true)
   assert.equal(effect.instance.passes[0].name, 'main')
-  assert.equal(effect.instance.tiling, 'supported')
+  assert.equal(effect.instance.tiling, 'exact')
   assert.equal(effect.instance.samplingRadius, 0)
-  assert.equal(effect.instance.loopLevel, 'frame')
+  assert.equal(effect.instance.loopLevel, 'exact')
   assert.deepEqual(effect.instance.cooperatingGroups, def.cooperatingGroups)
   assert.deepEqual(effect.instance.includes, ['shared/hash.glsl'])
   assert.equal(effect.instance.outputTex3d, 'volOut')
@@ -103,12 +103,45 @@ test('registerPortableEffect accepts Portable v2 object-keyed passes and preserv
   const texArg = op.args.find((a) => a.name === 'tex')
   const modeArg = op.args.find((a) => a.name === 'mode')
   assert.equal(seedArg.inheritsSeed, true)
-  assert.equal(texArg.unset, 'transparent')
-  assert.deepEqual(texArg.ui, { category: 'input' })
+  assert.equal(texArg.unset, 'black')
+  assert.deepEqual(texArg.ui, { category: 'input', control: 'surface' })
   assert.deepEqual(modeArg.displayOrder, ['b', 'a'])
+
+  // Authoritative overlap (scalar + expression samplingRadius), none + tilingReason, and loopLevel="noise"
+  await registerPortableEffect(core, portableV2('overlapExprEffect', {
+    tiling: 'overlap',
+    samplingRadius: { max: [{ px: 4, renderScale: true }, { param: 'mode', scale: 1.5, min: 0, max: 16 }] },
+    loopLevel: 'noise',
+  }))
+  assert.equal(core.getEffect('user.overlapExprEffect').tiling, 'overlap')
+
+  const noneDef = portableV2('tilingNoneEffect', { tiling: 'none', tilingReason: 'reads frame history' })
+  delete noneDef.samplingRadius
+  await registerPortableEffect(core, noneDef)
+  assert.equal(core.getEffect('user.tilingNoneEffect').tiling, 'none')
+
+  // Fallback admission rejects invalid tiling / samplingRadius / tilingReason / loopLevel fail-closed
+  for (const badOverride of [
+    { tiling: 'supported' },
+    { tiling: 'overlap', samplingRadius: undefined },
+    { tiling: 'overlap', samplingRadius: 1, tilingReason: 'forbidden' },
+    { tiling: 'overlap', samplingRadius: -1 },
+    { tiling: 'overlap', samplingRadius: {} },
+    { tiling: 'overlap', samplingRadius: { param: 'missing' } },
+    { tiling: 'overlap', samplingRadius: { max: [] } },
+    { tiling: 'exact', samplingRadius: 2 },
+    { tiling: 'exact', tilingReason: 'forbidden' },
+    { tiling: 'none', samplingRadius: undefined },
+    { tiling: 'none', tilingReason: 'stateful', samplingRadius: 1 },
+    { loopLevel: 'frame' },
+  ]) {
+    const badDef = portableV2('badTilingProbe', badOverride)
+    if (badOverride.samplingRadius === undefined && 'samplingRadius' in badOverride) delete badDef.samplingRadius
+    await assert.rejects(() => registerPortableEffect(core, badDef))
+  }
 })
 
-test('registerEffectInstance honors explicit starter flag, full pipeline inputs, and parameter metadata', async () => {
+test('registerEffectInstance honors explicit starter flag, object-keyed passes, full pipeline inputs, and parameter metadata', async () => {
   const core = makeMockCore()
   const allChoices = {}
 
@@ -117,7 +150,7 @@ test('registerEffectInstance honors explicit starter flag, full pipeline inputs,
     starter: true,
     globals: {
       seedOffset: { type: 'int', default: 1, inheritsSeed: true },
-      overlay: { type: 'surface', default: 'none', unset: 'transparent', ui: { category: 'input' } },
+      overlay: { type: 'surface', default: 'none', unset: 'black', ui: { category: 'input', control: 'surface' } },
       mode: { type: 'int', default: 0, displayOrder: ['two', 'one'], choices: { one: 0, two: 1 } },
     },
     passes: [{ program: 'main', inputs: { src: 'inputTex' }, outputs: { color: 'outputTex' } }],
@@ -126,9 +159,24 @@ test('registerEffectInstance honors explicit starter flag, full pipeline inputs,
   assert.equal(core.starters.has('synth.metaGen'), true)
   const op = core.ops.get('synth.metaGen')
   assert.equal(op.args.find((a) => a.name === 'seedOffset').inheritsSeed, true)
-  assert.equal(op.args.find((a) => a.name === 'overlay').unset, 'transparent')
-  assert.deepEqual(op.args.find((a) => a.name === 'overlay').ui, { category: 'input' })
+  assert.equal(op.args.find((a) => a.name === 'overlay').unset, 'black')
+  assert.deepEqual(op.args.find((a) => a.name === 'overlay').ui, { category: 'input', control: 'surface' })
   assert.deepEqual(op.args.find((a) => a.name === 'mode').displayOrder, ['two', 'one'])
+
+  // Object-keyed Portable v2 passes in registerEffectInstance classify starters without throwing
+  await registerEffectInstance(core, 'synth', 'mapGen', {
+    func: 'mapGen',
+    globals: {},
+    passes: { main: { program: 'main', inputs: { prev: 'selfTex' }, outputs: { color: 'outputTex' } } },
+  }, allChoices)
+  assert.equal(core.starters.has('synth.mapGen'), true)
+
+  await registerEffectInstance(core, 'filter', 'mapFilter', {
+    func: 'mapFilter',
+    globals: {},
+    passes: { main: { program: 'main', inputs: { g: 'inputGeo' }, outputs: { color: 'outputTex' } } },
+  }, allChoices)
+  assert.equal(core.starters.has('filter.mapFilter'), false)
 
   // A particle/geometry consumer without explicit starter must NOT be classified as a starter
   await registerEffectInstance(core, 'points', 'flowTest', {
