@@ -120,6 +120,22 @@ test('array bindings unparse with the published precision and literal forms', ()
   assert.equal(candidate.unparse(candidate.compile(text)), text)
 })
 
+test('negative zero keeps its sign through validation and unparsing', () => {
+  const cases = [
+    'search synth\nlet values = [-0, 1]\nnoise().write(o0)',
+    'search synth\nnoise(speed: -0).write(o0)',
+    'search synth\nlet s = -0\nnoise(speed: s).write(o0)',
+  ]
+  for (const source of cases) {
+    const text = candidate.unparse(candidate.compile(source))
+    assert.equal(text, reference.unparse(reference.compile(source)))
+    assert.ok(text.includes('-0'), text)
+    assert.equal(candidate.unparse(candidate.compile(text)), text)
+  }
+  const bound = candidate.compile(cases[2]).plans[0].chain[0]
+  assert.ok(Object.is(bound.args.speed.value, -0), 'a let-bound argument keeps negative zero')
+})
+
 test('depth attachment preserves the framebuffer selected by its caller', () => {
   const probe = Backend => {
     const target = { name: 'draw-target' }

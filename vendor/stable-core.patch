@@ -339,6 +339,13 @@
      const programSearchOrder = ast.namespace?.searchOrder
      if (!programSearchOrder || programSearchOrder.length === 0) {
          throw new Error("Missing required 'search' directive. Every program must start with 'search <namespace>, ...' to specify namespace search order.")
+@@ -232,1 +246,5 @@
+-        return node && typeof node === 'object' ? JSON.parse(JSON.stringify(node)) : node
++        if (!node || typeof node !== 'object') return node
++        if (Array.isArray(node)) return node.map(clone)
++        const copy = {}
++        for (const [key, value] of Object.entries(node)) copy[key] = clone(value)
++        return copy
 @@ -240,6 +254,14 @@
          return false
      }
@@ -758,6 +765,13 @@
  function formatMidi(midi) {
      if ((midi.channel && typeof midi.channel === 'object') ||
          (midi.zone && typeof midi.zone === 'object')) return formatLetExpr(midi)
+@@ -183,5 +280,6 @@
+ function formatLosslessNumber(value) {
+     if (Number.isNaN(value)) return '0 / 0'
+     if (value === Infinity) return '1 / 0'
+     if (value === -Infinity) return '-1 / 0'
++    if (Object.is(value, -0)) return '-0'
+     const text = String(value)
 @@ -654,18 +777,21 @@
          // Handle Read node (pipeline built-in)
          if (value.type === 'Read') {

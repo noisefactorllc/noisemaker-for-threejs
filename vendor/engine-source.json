@@ -1,6 +1,6 @@
 {
-  "version": "1.5.54",
-  "source": "39bbd2a85f4f62197830e151175f2d7d8855082b",
+  "version": "1.5.55",
+  "source": "70f83c893c80ce800b952e168acddff8469688fe",
   "baseline": "478f94eae7ebe34116dfc661ac52b373b884008b",
   "overrides": {
     "shaders/src/lang/parser.js": {
@@ -9,11 +9,11 @@
     },
     "shaders/src/lang/validator.js": {
       "inputSha256": "6a7b98baf0bc19abce3fa3deb7b068d57d28ebb64b30d21ae7e748b7d33b0a2a",
-      "outputSha256": "e31f2799d1a1db85475461ad8dbdbebc25bbeaa95a712c543130028ae1b684d6"
+      "outputSha256": "41b111ea12d1fa24a866daddf7e94c99ff33d75f031d4f037d15e878f19452aa"
     },
     "shaders/src/lang/unparser.js": {
       "inputSha256": "0f0067d265cd6bbbe52a4f50ea511f77408c55c8047065e102982c2dc8f9ea8b",
-      "outputSha256": "980df1e86f9d7737bec400b38abf9d6ef422f4d997b639941acdd4b6d272d5f7"
+      "outputSha256": "52567908c42c16677172bf87dc6da88ac0ade660d78d95ffb9d8007d5043958b"
     },
     "shaders/src/runtime/expander.js": {
       "inputSha256": "ee07eedd35e5efa9924dc1a85affba561a63d438388da896120f3a062f54c3fa",

@@ -52,6 +52,8 @@ test('the shipped bundle retains stable element ids and excludes experimental su
   const text = core.unparse(core.compile(literal))
   assert.equal(text, derived.unparse(derived.compile(literal)))
   assert.match(text, /0\.123456789012345, 0\.14285714285714285/)
+  assert.ok(core.unparse(core.compile('search synth\nlet s = -0\nnoise(speed: s).write(o0)')).includes('-0'),
+    'the shipped bundle keeps negative zero')
   for (const source of ['noise(1, scaleX: 2).write(o0)', 'scene().write(o0)', 'let node = {x: 1}\nnoise().write(o0)']) {
     assert.throws(() => core.compileGraph('search synth\n' + source))
   }
