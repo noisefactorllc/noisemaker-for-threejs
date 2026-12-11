@@ -1,2 +1,3 @@
 * text=auto eol=lf
 vendor/stable-core.patch text eol=lf
+export-kit/engine/noisemaker-shaders-core.esm.min.js linguist-generated=true -diff

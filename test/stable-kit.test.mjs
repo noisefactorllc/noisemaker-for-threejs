@@ -36,7 +36,7 @@ test('the committed engine is reproducible and altered bundle bytes fail the gat
 })
 
 test('the shipped bundle retains stable element ids and excludes experimental surfaces', async () => {
-  await bootEngine()
+  const { core: derived } = await bootEngine()
   const core = await import('../export-kit/engine/noisemaker-shaders-core.esm.min.js')
   await bootCore(core)
   const { default: noise } = await import('../export-kit/engine/effects/synth/noise.js')
@@ -46,6 +46,12 @@ test('the shipped bundle retains stable element ids and excludes experimental su
   const source = 'search synth\nnoise(_id: "generator").write(o0)'
   assert.equal(core.compile(source).plans[0].chain[0].args._id, 'generator')
   assert.ok(core.compileGraph(source).passes.length)
+  // The committed bundle emits the same literal text as the derived stable
+  // source, including the lossless number form.
+  const literal = 'search synth\nlet values = [0.123456789012345, 1 / 7]\nnoise().write(o0)'
+  const text = core.unparse(core.compile(literal))
+  assert.equal(text, derived.unparse(derived.compile(literal)))
+  assert.match(text, /0\.123456789012345, 0\.14285714285714285/)
   for (const source of ['noise(1, scaleX: 2).write(o0)', 'scene().write(o0)', 'let node = {x: 1}\nnoise().write(o0)']) {
     assert.throws(() => core.compileGraph('search synth\n' + source))
   }

@@ -84,6 +84,24 @@ test('stable derivation preserves shared geometry and excludes experimental modu
   assert.deepEqual(Array.from(packed.positionData), [0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 0])
 })
 
+test('stable derivation re-derives every patched input from the pinned publication', () => {
+  const lock = JSON.parse(readFileSync(new URL('../vendor/engine-source.json', import.meta.url)))
+  const metadata = JSON.parse(readFileSync(new URL('../vendor/noisemaker/deployment-meta.json', import.meta.url)))
+  assert.equal(metadata.version, lock.version)
+  assert.equal(metadata.git_hash, lock.source)
+  const inputs = JSON.parse(readFileSync(new URL('../vendor/noisemaker/stable-source-inputs.json', import.meta.url)))
+  assert.equal(inputs.source, lock.source)
+  const patches = parsePatchSections(readFileSync(new URL('../vendor/stable-core.patch', import.meta.url), 'utf8'))
+  for (const [path, override] of Object.entries(lock.overrides)) {
+    const upstream = readFileSync(new URL(`../vendor/noisemaker/source-cache/${lock.baseline}/${path}`, import.meta.url), 'utf8')
+    assert.equal(createHash('sha256').update(upstream).digest('hex'), override.inputSha256, path)
+    const derived = applyPatch(upstream, patches.get(path))
+    assert.equal(createHash('sha256').update(derived).digest('hex'), override.outputSha256, path)
+    const materialized = readFileSync(new URL(`../vendor/noisemaker/stable-source/${path}`, import.meta.url), 'utf8')
+    assert.equal(derived, materialized, path)
+  }
+})
+
 test('experimental grammar exists in the reference but is absent from the stable compiler', () => {
   const source = 'search synth\nnoise(1, scaleX: 2).write(o0)'
   assert.doesNotThrow(() => reference.compileGraph(source))
@@ -94,7 +112,12 @@ test('experimental grammar exists in the reference but is absent from the stable
 
 test('array bindings unparse with the published precision and literal forms', () => {
   const source = 'search synth\nlet values = [0.123456789012345, 1 / 7, #804020, true]\nnoise().write(o0)'
-  assert.equal(candidate.unparse(candidate.compile(source)), reference.unparse(reference.compile(source)))
+  const text = candidate.unparse(candidate.compile(source))
+  assert.equal(text, reference.unparse(reference.compile(source)))
+  // The literal emitter must not round: every significant digit survives
+  // compile -> unparse -> compile.
+  assert.match(text, /0\.123456789012345, 0\.14285714285714285/)
+  assert.equal(candidate.unparse(candidate.compile(text)), text)
 })
 
 test('depth attachment preserves the framebuffer selected by its caller', () => {
