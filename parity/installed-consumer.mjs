@@ -32,6 +32,7 @@ import { chromium } from '@playwright/test'
 import { startLoopbackServer } from './loopback-server.mjs'
 import { parityHeadless, chromiumLaunchArgs } from './launch-args.mjs'
 import { stableSourceIdentity } from './stable-source-identity.mjs'
+import { isLiveImage } from './live-image.mjs'
 import { createHash } from 'node:crypto'
 import { mkdirSync, writeFileSync, readFileSync, readdirSync } from 'node:fs'
 import http from 'node:http'
@@ -387,10 +388,10 @@ if (invalid.threw !== true || invalid.name !== 'SyntaxError' || !invalid.diagnos
   || !String(invalid.message || '').includes("'o9'")) {
   gate.push('invalidDsl did not produce the expected L004 contract: ' + JSON.stringify(invalid))
 }
-if (!(tex.samples === 65536 && tex.min > 0 && tex.max >= 1 && tex.max - tex.min > 0.5 && tex.mean > 0.1)) {
+if (!isLiveImage(tex, 65536)) {
   gate.push('textureStats is not a live non-constant image: ' + JSON.stringify(tex))
 }
-if (!(rec.samples === 65536 && rec.min > 0 && rec.max >= 1 && rec.max - rec.min > 0.5 && rec.mean > 0.1)) {
+if (!isLiveImage(rec, 65536)) {
   gate.push('recoveryStats is not a live non-constant image: ' + JSON.stringify(rec))
 }
 if (!(gpu.mean > 1)) gate.push('meshGpuReadback mean is ' + gpu.mean)

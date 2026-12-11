@@ -14,19 +14,23 @@ BASE="https://shaders.noisedeck.app/${VERSION}"
 OUT="$ROOT/vendor/noisemaker-legacy"
 EFFECTS="$OUT/effects"
 
+# A transient network error on one file is retried a bounded number of times.
+# Any file still missing after that fails the fetch.
+FETCH=(curl -fsSL --retry 4 --retry-delay 2 --retry-all-errors)
+
 mkdir -p "$EFFECTS"
 echo "[legacy] engine $BASE -> $OUT"
-curl -fsSL --max-time 60 "$BASE/noisemaker-shaders-core.esm.js" -o "$OUT/noisemaker-shaders-core.esm.js"
-curl -fsSL --max-time 30 "$BASE/deployment-meta.json" -o "$OUT/deployment-meta.json"
+"${FETCH[@]}" --max-time 60 "$BASE/noisemaker-shaders-core.esm.js" -o "$OUT/noisemaker-shaders-core.esm.js"
+"${FETCH[@]}" --max-time 30 "$BASE/deployment-meta.json" -o "$OUT/deployment-meta.json"
 node -e 'const m = require(process.argv[1]); if (m.version !== process.argv[2]) { console.error(`[legacy] archive version ${m.version} != ${process.argv[2]}`); process.exit(1) }' "$OUT/deployment-meta.json" "$VERSION"
-curl -fsSL --max-time 30 "$BASE/effects/manifest.json" -o "$EFFECTS/manifest.json"
+"${FETCH[@]}" --max-time 30 "$BASE/effects/manifest.json" -o "$EFFECTS/manifest.json"
 codes=$(node -e 'console.log(Object.keys(require(process.argv[1])).join("\n"))' "$EFFECTS/manifest.json")
 n=0; ok=0
 for id in $codes; do
   n=$((n+1))
   ns="${id%%/*}"; eff="${id##*/}"
   mkdir -p "$EFFECTS/$ns"
-  if curl -fsSL --max-time 30 "$BASE/effects/$ns/$eff.js" -o "$EFFECTS/$ns/$eff.js"; then ok=$((ok+1)); else echo "[legacy]   MISS $id"; fi
+  if "${FETCH[@]}" --max-time 30 "$BASE/effects/$ns/$eff.js" -o "$EFFECTS/$ns/$eff.js"; then ok=$((ok+1)); else echo "[legacy]   MISS $id"; fi
 done
 if [ "$ok" -ne "$n" ]; then echo "[legacy] fetched $ok/$n mini-bundles"; exit 1; fi
 echo "$VERSION" > "$OUT/VERSION"
