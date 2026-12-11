@@ -8,6 +8,7 @@ parity/.venv/
 # Engine fetch and source-derivation cache. The reproducible stable export-kit
 # engine is committed separately under export-kit/engine/.
 vendor/noisemaker/
+vendor/noisemaker-legacy/
 src/vendor/
 
 # Python

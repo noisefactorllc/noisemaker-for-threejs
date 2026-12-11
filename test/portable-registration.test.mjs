@@ -109,9 +109,7 @@ test('Invalid Portable packages fail before registration and leave a valid name 
 test('Portable names that search user cannot call are rejected', { skip }, async () => {
   // A surface reference (`o1`) reads as an OUTPUT_REF, not a call; a reserved parser-call
   // name (`osc`) transforms into another node (upstream GAP-012: reserved func rejection).
-  // Trailing-identifier prefixes (`o1x`, `vol2d`) lex as a reference token plus junk, so the
-  // source parser refuses them too.
-  for (const func of ['o1', 'osc', 'o1x', 'vol2d']) {
+  for (const func of ['o1', 'osc']) {
     await assert.rejects(
       () => registerPortableEffect(core, definition(func)),
       new RegExp(`Portable effect: reserved func ${func}`),
@@ -119,6 +117,14 @@ test('Portable names that search user cannot call are rejected', { skip }, async
     )
     assert.equal(core.getEffect(`user.${func}`), undefined)
     assert.equal(core.getEffect(func), undefined)
+  }
+})
+
+test('Portable names that only start like a surface reference are callable', { skip }, async () => {
+  // The lexer reads `o1x` and `vol2d` as whole identifiers, not as a reference token plus junk.
+  for (const func of ['o1x', 'vol2d']) {
+    await registerPortableEffect(core, definition(func))
+    assert.ok(core.getEffect(`user.${func}`) instanceof core.Effect, func)
   }
 })
 

@@ -72,7 +72,7 @@ const outDir = join(repoRoot, 'parity', 'out')
 mkdirSync(outDir, { recursive: true })
 
 const ledger = {}
-let pass = 0, fail = 0, err = 0, worst = 0
+let pass = 0, fail = 0, err = 0, worst = 0, excluded = 0, refusal = 0
 let batchOut = ''
 let batchFailure = null
 if (files.length > 0) {
@@ -123,6 +123,23 @@ if (files.length > 0) {
 const escapeRe = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 for (const f of files) {
   const name = basename(f, '.dsl')
+  // Routed cases that render no pixels (parity/fixture-routing.mjs): an
+  // excluded-experimental case, or a refusal check that both engines reproduced.
+  // Neither counts as a pass.
+  const excludedLine = batchOut.split('\n').find((line) => line.startsWith(`[ts] ${name}: EXCLUDED-EXPERIMENTAL `))
+  if (excludedLine) {
+    ledger[name] = { status: 'EXCLUDED', reason: excludedLine.slice(`[ts] ${name}: EXCLUDED-EXPERIMENTAL `.length) }
+    excluded++
+    console.log(`EXCL ${name} | ${ledger[name].reason}`)
+    continue
+  }
+  if (batchOut.split('\n').includes(`[ts] ${name}: REFUSAL-CHECK passed`)) {
+    const record = batchOut.split('\n').find((line) => line.startsWith(`PARITY-REFUSAL {"name":${JSON.stringify(name)},`))
+    ledger[name] = { status: 'REFUSAL', codes: record ? JSON.parse(record.slice('PARITY-REFUSAL '.length)).codes : null }
+    refusal++
+    console.log(`REFU ${name} | ${(ledger[name].codes ?? []).join(',')}`)
+    continue
+  }
   const sampleRe = new RegExp(`\\[(PASS|FAIL)\\] ${escapeRe(name)}@f(\\d+): max-abs-diff=([0-9.]+) mean-abs-diff=([0-9.]+) ssim=([0-9.]+)`, 'g')
   const samples = [...batchOut.matchAll(sampleRe)]
   const worstLine = new RegExp(`\\[ts\\] ${escapeRe(name)}: worst max-abs-diff across \\d+ samples = ([0-9.]+)`).exec(batchOut)
@@ -161,6 +178,6 @@ const shardSuffix = shard ? `.shard${shardIdx}of${shardCount}` : ''
 const ledgerPath = join(outDir, `mode-ledger${ledgerSuffix}${excludeSuffix}${shardSuffix}.json`)
 writeFileSync(ledgerPath, `${JSON.stringify(ledger, null, 1)}\n`)
 console.log('')
-console.log(`==== PROGRAMS SWEEP: PASS=${pass} FAIL=${fail} ERR=${err} worst=${worst} (frames=${frames} capture=${capture} size=${size}${shard ? ` shard=${shard}` : ''}) ====`)
+console.log(`==== PROGRAMS SWEEP: PASS=${pass} FAIL=${fail} ERR=${err} EXCLUDED=${excluded} REFUSAL=${refusal} worst=${worst} (frames=${frames} capture=${capture} size=${size}${shard ? ` shard=${shard}` : ''}) ====`)
 console.log(`ledger written: ${ledgerPath}`)
 if (fail > 0 || err > 0) process.exitCode = 1

@@ -34,7 +34,7 @@ test('a corpus compile failure fails, whichever program it is', () => {
   }
 })
 
-test('whole-port scope: 291 single-frame programs + 15 stateful + 88 corpus, disjoint, none excluded', () => {
+test('whole-port scope: 295 single-frame programs + 15 stateful + 88 corpus, disjoint, none excluded', () => {
   const scope = mod.wholePortIds()
   const total = [...scope.programs, ...scope.stateful, ...scope.corpus]
   // No double count: the 15 stateful fixtures live in parity/programs and are
@@ -46,7 +46,7 @@ test('whole-port scope: 291 single-frame programs + 15 stateful + 88 corpus, dis
   for (const userEffectProgram of '4bm9AA 7INvow B5oBsA PmJyUQ d-MpwA fKPUww liTYEg'.split(' ')) {
     assert.ok(total.includes(userEffectProgram), `user-effect corpus program ${userEffectProgram} must be in the whole-port scope`)
   }
-  assert.equal(scope.programs.length + scope.stateful.length + scope.corpus.length, 394)
+  assert.equal(scope.programs.length + scope.stateful.length + scope.corpus.length, 398)
 })
 
 const bloomSample = {
@@ -155,6 +155,31 @@ test('aggregateOk enforces the PARITY-SUMMARY exit contract', () => {
   }
 })
 
+test('aggregateOk counts refusal checks apart from pixel passes and excluded cases outside execution', () => {
+  const routed = { expected: 5, executed: 4, exact: 3, strict: 0, near: 0, defer: 0, skip: 0, fail: 0, missing: 0, refusal: 1, excluded: 1 }
+  assert.equal(mod.aggregateOk(routed), true)
+  for (const bad of [
+    { ...routed, excluded: 0 },
+    { ...routed, refusal: 0 },
+    { ...routed, executed: 5 },
+    { ...routed, refusal: 0, fail: 1 },
+  ]) {
+    assert.equal(mod.aggregateOk(bad), false, JSON.stringify(bad))
+  }
+})
+
+test('routedOutcome: an excluded case and a reproduced refusal render no pixels; anything else fails', () => {
+  const refusal = 'PARITY-REFUSAL {"name":"solid","revision":{"from":0,"to":9},"report":[],"codes":["S002","S009"]}\n[ts] solid: REFUSAL-CHECK passed\n'
+  assert.equal(mod.routedOutcome(refusal, 0, 'solid'), 'refusal')
+  assert.equal(mod.routedOutcome(refusal, 1, 'solid'), 'fail')
+  assert.equal(mod.routedOutcome('[ts] solid: REFUSAL-CHECK passed\n', 0, 'solid'), 'fail')
+  assert.equal(mod.routedOutcome('[ts] mesh: EXCLUDED-EXPERIMENTAL camera(pos: [0, 0, 10])\n', 0, 'mesh'), 'excluded')
+  assert.equal(mod.routedOutcome('[ts] mesh: EXCLUDED-EXPERIMENTAL camera(pos: [0, 0, 10])\n', 1, 'mesh'), 'fail')
+  assert.equal(mod.routedOutcome(renderOutput([{ ...bloomSample, max_abs_diff: 0, mean_abs_diff: 0, ssim: 1, changed_pixels: 0, changed_rgb_channels: 0, passed: true }]), 0, 'bloom'), null)
+  assert.equal(classify({ name: 'mesh', outcome: 'excluded', errLine: false }), 'excluded')
+  assert.equal(classify({ name: 'solid', outcome: 'fail', errLine: true }), 'fail')
+})
+
 // Authority coverage audit: a renderable manifest program with no parity case
 // must surface as missing instead of being silently omitted from the scope.
 function auditWith(manifest, { programIds = new Set(), corpusIds = [], text = {} } = {}) {
@@ -190,6 +215,15 @@ test('auditAuthority: a stale composite map entry is missing, not silently cover
   const manifest = { 'render/renderCubemap3d': { glsl: { renderCubemap3d: 'combined' } } }
   const a = auditWith(manifest, { programIds: new Set(['unrelated']) })
   assert.deepEqual(a.missing, ['render/renderCubemap3d'])
+})
+
+test('auditAuthority: an excluded or refused fixture covers nothing', () => {
+  const manifest = { 'render/meshRender': { glsl: { render: { f: 1, v: 1 } } }, 'synth/solid': { glsl: { solid: 'combined' } } }
+  const route = (id) => ({ mesh: { lane: 'excluded' }, solid: { lane: 'refusal' }, cx: { lane: 'excluded' } })[id] ?? { lane: 'standard' }
+  const excluded = mod.auditAuthority({ manifest, programIds: new Set(['mesh', 'solid']), corpusIds: ['cx'], fixtureText: () => 'noise().meshRender().write(o0)\n', route })
+  assert.deepEqual(excluded.missing, ['render/meshRender', 'synth/solid'])
+  const pixel = mod.auditAuthority({ manifest, programIds: new Set(['mesh_default_view', 'solid_color']), corpusIds: [], fixtureText: () => null, route })
+  assert.deepEqual(pixel.missing, [])
 })
 
 test('auditAuthority: a program retired from the current engine is not counted', () => {

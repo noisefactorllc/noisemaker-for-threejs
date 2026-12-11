@@ -36,12 +36,18 @@ else
   OUT="$ROOT/parity/out/CORPUS.txt"
 fi
 : > "$OUT"
-pass=0; fail=0; err=0; worst=0; rc=0
+pass=0; fail=0; err=0; excl=0; worst=0; rc=0
 for prog in "${CORPUS_DSL[@]}"; do
   [ -e "$prog" ] || { echo "no corpus — run: node parity/fetch-corpus.mjs"; exit 1; }
   name=$(basename "$prog" .dsl)
   status=0
   out=$(node "$ROOT/parity/timeseries.mjs" "$prog" --frames "$FRAMES" --capture "$CAPTURE" --size "$SIZE" 2>&1) || status=$?
+  # An excluded-experimental case (parity/fixture-routing.mjs) renders nothing
+  # and is not a pass.
+  if [ "$status" -eq 0 ] && echo "$out" | grep -F "[ts] $name: EXCLUDED-EXPERIMENTAL " >/dev/null; then
+    echo "EXCL $name" | tee -a "$OUT"; excl=$((excl+1))
+    continue
+  fi
   line=$(echo "$out" | grep -E "worst max-abs-diff" | tail -1)
   if [ "$status" -ne 0 ] || [ -z "$line" ]; then
     printf '%s\n' "$out"
@@ -58,5 +64,5 @@ for prog in "${CORPUS_DSL[@]}"; do
   awk "BEGIN{exit !(${m:-0}>$worst)}" && worst=$m
 done
 echo "" | tee -a "$OUT"
-echo "==== CORPUS SWEEP: PASS=$pass FAIL=$fail ERR=$err worst=$worst (frames=$FRAMES capture=$CAPTURE size=$SIZE${SHARD:+ shard=$SHARD_IDX of $SHARD_TOTAL}) ====" | tee -a "$OUT"
+echo "==== CORPUS SWEEP: PASS=$pass FAIL=$fail ERR=$err EXCLUDED=$excl worst=$worst (frames=$FRAMES capture=$CAPTURE size=$SIZE${SHARD:+ shard=$SHARD_IDX of $SHARD_TOTAL}) ====" | tee -a "$OUT"
 exit $rc

@@ -219,7 +219,7 @@ function sample (png, box) {
 const across = rgb => rgb.topRight[0] - rgb.topLeft[0]
 const down = rgb => rgb.bottomLeft[1] - rgb.topLeft[1]
 
-const RENDERER = 'pointsRender(viewMode: perspective, rotateX: 1.5708, density: 100, intensity: 0, inputIntensity: 0)'
+const RENDERER = 'pointsRender(viewMode: perspective, rotation: [90.000210, 0, 0], translation: [0, 0, 3], density: 100, intensity: 0, inputIntensity: 0)'
 const gridDsl = ({ gridScale, stateSize }) => `search synth, points, render
 testPattern(pattern: uvMap).write(o1)
 solid(color: #ffffff).pointsEmit(stateSize: ${stateSize}).heightGrid(gridScale: ${gridScale}, heightScale: 0, diffuseTex: read(o1)).${RENDERER}.write(o0)

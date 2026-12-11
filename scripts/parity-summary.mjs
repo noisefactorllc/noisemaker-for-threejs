@@ -3,11 +3,15 @@
 // port and compares each with the authority's golden, printing a final
 // machine-readable line:
 //
-//   PARITY-SUMMARY {"expected":N,"executed":N,"exact":N,"strict":N,"near":N,"defer":N,"skip":N,"fail":N,"missing":N}
+//   PARITY-SUMMARY {"expected":N,"executed":N,"exact":N,"strict":N,"near":N,"defer":N,"skip":N,"fail":N,"missing":N,"refusal":N,"excluded":N}
 //
 // expected counts the authority's cases; exact the byte-identical ones; strict
 // the other passes within the port's published numerical contract; near the
 // tolerated mismatches beyond it; defer, skip, fail and missing the rest.
+// refusal counts the passing refusal checks and excluded the
+// excluded-experimental cases (parity/fixture-routing.mjs). Neither is a pixel
+// pass: a refusal check is executed apart from the pixel totals, and an
+// excluded case is not executed.
 //
 // Usage:
 //   scripts/parity-summary [caseId...]
@@ -27,13 +31,14 @@
 //   An ERR with no result at all, on either side, is fail; a case id that
 //   matches no fixture is missing.
 //
-// Exit status is 0 only when executed == expected and exact + strict equals
-// executed, with near/defer/skip/fail/missing all 0.
+// Exit status is 0 only when executed + excluded == expected and exact +
+// strict + refusal equals executed, with near/defer/skip/fail/missing all 0.
 import { readdirSync, readFileSync, existsSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 import { dirname, join, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { currentPrograms } from '../parity/current-programs.mjs'
+import { routeOf } from '../parity/fixture-routing.mjs'
 
 // Prerequisite check: fail loudly and self-diagnose instead of crashing with
 // a raw stack when the vendored authority manifest, the corpus, or the venv
@@ -64,7 +69,8 @@ const BLOOM_NEAR_BOUNDS = {
   changed_pixels_max: 8192, changed_rgb_channels_max: 10485, changed_alpha_channels: 0,
 }
 
-export function classify({ name, worst, failLine, errLine, kind, samples = [] }) {
+export function classify({ name, worst, failLine, errLine, kind, samples = [], outcome = null }) {
+  if (outcome) return errLine ? 'fail' : outcome
   if (errLine || worst === null || worst === undefined) return 'fail'
   const w = Number(worst)
   if (failLine) {
@@ -110,17 +116,19 @@ const PROGRAM_CASE_BY_KEY = {
   'points/dla': 'agent_dla',
   'points/physarum': 'agent_physarum',
   'points/physical': 'agent_physical',
-  'points/heightGrid': 'heightGrid_pointsRender_perspective',
+  'points/heightGrid': 'heightGrid_default_view',
+  'points/attractor': 'agent_attractor',
+  'synth/solid': 'solid_color',
   'render/renderCubemap3d': 'synth3d_renderCubemap3d',
   'render/renderCubemapSurface': 'synth3d_renderCubemapSurface',
   'render/renderLit3d': 'synth3d_renderLit3d',
   'render/renderLandscape3d': 'heightmap3d_landscape',
   'render/render3d': 'synth3d_cell3d',
-  'render/meshLoader': 'mesh',
-  'render/meshRender': 'mesh',
+  'render/meshLoader': 'mesh_default_view',
+  'render/meshRender': 'mesh_default_view',
   'render/pointsEmit': 'agent_buddhabrot',
   'render/pointsRender': 'agent_buddhabrot',
-  'render/pointsBillboardRender': 'heightGrid_billboard',
+  'render/pointsBillboardRender': 'heightGrid_default_view',
 }
 
 // Coverage audit over the AUTHORITY manifest: every renderable manifest
@@ -128,7 +136,9 @@ const PROGRAM_CASE_BY_KEY = {
 // fixture (basename), a mapped composite fixture, or a fixture (programs or
 // corpus) whose DSL text invokes the program. A manifest program with none of
 // these is reported missing so a renderable authority addition can never be
-// silently omitted from the whole-port scope.
+// silently omitted from the whole-port scope. Only a fixture that renders
+// pixels covers a program: an excluded-experimental case or a refusal check
+// does not.
 export function auditAuthority({
   manifest = JSON.parse(readFileSync(join(root, 'vendor', 'noisemaker', 'effects', 'manifest.json'), 'utf8')),
   programIds = new Set(readdirSync(progDir).filter((f) => f.endsWith('.dsl')).map((f) => basename(f, '.dsl'))),
@@ -141,17 +151,19 @@ export function auditAuthority({
   },
   corpusIds = existsSync(corpusDir) ? readdirSync(corpusDir).filter((f) => f.endsWith('.dsl')).map((f) => basename(f, '.dsl')) : [],
   retired = currentPrograms,
+  route = routeOf,
 } = {}) {
   const covered = []
   const missing = []
+  const renders = (id) => !['excluded', 'refusal'].includes(route(id).lane)
   const keys = Object.keys(manifest).filter((k) => manifest[k].glsl)
   for (const key of keys.sort()) {
     const name = key.split('/')[1]
     if (!retired([name], manifest, () => {}).includes(name)) continue // retired from the current engine
     const mapped = PROGRAM_CASE_BY_KEY[key]
-    if (mapped && programIds.has(mapped)) { covered.push({ key, via: mapped }); continue }
-    if (programIds.has(name)) { covered.push({ key, via: name }); continue }
-    const corpusHit = corpusIds.find((id) => { const t = fixtureText(id); return t && new RegExp(`\\.${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\(`).test(t) })
+    if (mapped && programIds.has(mapped) && renders(mapped)) { covered.push({ key, via: mapped }); continue }
+    if (programIds.has(name) && renders(name)) { covered.push({ key, via: name }); continue }
+    const corpusHit = corpusIds.filter(renders).find((id) => { const t = fixtureText(id); return t && new RegExp(`\\.${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\(`).test(t) })
     if (corpusHit) { covered.push({ key, via: corpusHit }); continue }
     missing.push(key)
   }
@@ -161,7 +173,7 @@ export function auditAuthority({
 // Whole-port scope: current programs EXCLUDING the 15 stateful effects (they
 // are counted as separate time-series cases — a single-frame render would not
 // exercise their contract), the stateful set itself in time-series mode, and
-// the whole corpus. 291 + 15 + 88 = 394; the stateful fixtures are NOT
+// the whole corpus. 295 + 15 + 88 = 398; the stateful fixtures are NOT
 // double-counted.
 export function wholePortIds() {
   const statefulIds = [...STATEFUL].filter((n) => existsSync(join(progDir, `${n}.dsl`)))
@@ -221,7 +233,21 @@ export function parseRender(out, status, { name, expectedSamples } = {}) {
 }
 
 export function aggregateOk(c) {
-  return c.executed === c.expected && c.exact + c.strict === c.executed && c.near === 0 && c.defer === 0 && c.skip === 0 && c.fail === 0 && c.missing === 0
+  const refusal = c.refusal ?? 0
+  const excluded = c.excluded ?? 0
+  return c.executed + excluded === c.expected && c.exact + c.strict + refusal === c.executed && c.near === 0 && c.defer === 0 && c.skip === 0 && c.fail === 0 && c.missing === 0
+}
+
+// The routed outcome of a case that renders no pixels: an excluded-experimental
+// case, or a refusal check whose recorded refusal both engines reproduced.
+export function routedOutcome(out, status, name) {
+  const lines = out.split('\n')
+  if (lines.some((l) => l.startsWith(`[ts] ${name}: EXCLUDED-EXPERIMENTAL `))) return status === 0 ? 'excluded' : 'fail'
+  if (lines.includes(`[ts] ${name}: REFUSAL-CHECK passed`)) {
+    const records = lines.filter((l) => l.startsWith('PARITY-REFUSAL '))
+    return status === 0 && records.length === 1 && JSON.parse(records[0].slice('PARITY-REFUSAL '.length)).name === name ? 'refusal' : 'fail'
+  }
+  return null
 }
 
 function renderCase(name, kind) {
@@ -230,6 +256,8 @@ function renderCase(name, kind) {
   // The harness's per-mode console counts pass through as recorded evidence;
   // they do not change the classification.
   const consoleLines = out.split('\n').filter((line) => line.startsWith('PARITY-CONSOLE '))
+  const outcome = routedOutcome(out, r.status, name)
+  if (outcome) return { outcome, errLine: outcome === 'fail', worst: null, failLine: false, samples: [], consoleLines }
   return { ...parseRender(out, r.status, { name, expectedSamples: kind === 'programs' ? 1 : 2 }), consoleLines }
 }
 
@@ -238,7 +266,7 @@ async function main() {
   checkPrerequisites({ needCorpus: !ids.length || ids.some((id) => existsSync(join(corpusDir, `${id}.dsl`))) })
   const scope = wholePortIds()
   const expectedIds = ids.length ? ids : [...scope.programs, ...scope.stateful, ...scope.corpus]
-  const counts = { expected: expectedIds.length, executed: 0, exact: 0, strict: 0, near: 0, defer: 0, skip: 0, fail: 0, missing: 0 }
+  const counts = { expected: expectedIds.length, executed: 0, exact: 0, strict: 0, near: 0, defer: 0, skip: 0, fail: 0, missing: 0, refusal: 0, excluded: 0 }
   if (!ids.length) {
     // Authority coverage audit: a renderable manifest program with no parity
     // case is missing, so the summary can never pass while the authority
@@ -252,7 +280,7 @@ async function main() {
     if (!kind) { counts.missing++; continue }
     const res = renderCase(id, kind)
     const status = classify({ name: id, ...res, kind })
-    counts.executed++
+    if (status !== 'excluded') counts.executed++
     counts[status]++
     for (const line of res.consoleLines) process.stdout.write(`${line}\n`)
     process.stdout.write(`${status} ${id} (worst=${res.worst}${res.failLine ? ' [FAIL]' : ''})\n`)

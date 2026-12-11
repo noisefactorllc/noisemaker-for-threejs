@@ -350,14 +350,21 @@
       }
       }
 
-      window.__nm_timeseries = async ({ dsl, mode, size, frames, captureEvery, loopFrames, inject, effects = [] }) => {
-        const engine = await import(mode === 'candidate' ? '/src/engine-browser.js' : '/parity/reference-engine.mjs')
+      // lane (parity/fixture-routing.mjs): 'standard' renders the fixture as it is;
+      // 'migrated' renders each engine's own migrate() output; 'legacy' renders the
+      // golden on the pinned 1.x archive and the candidate's `shaders 1` program
+      // through the port's pragma path on the same archive.
+      window.__nm_timeseries = async ({ dsl, mode, lane = 'standard', size, frames, captureEvery, loopFrames, inject, effects = [] }) => {
+        const legacy = lane === 'legacy'
+        const engine = await import(mode === 'candidate' ? '/src/engine-browser.js'
+          : (legacy ? '/parity/legacy-reference-engine.mjs' : '/parity/reference-engine.mjs'))
         const { compileGraph, createPipeline, loadEffectsForDsl, registerPortableEffectInstance } = engine
         core = engine.core
+        if (lane === 'migrated') dsl = core.migrate(dsl).source
         const canvas = document.getElementById('c')
         canvas.width = size
         canvas.height = size
-        await loadEffectsForDsl(dsl)
+        if (!(legacy && mode === 'candidate')) await loadEffectsForDsl(dsl)
         // User effects published with a shared program (Portable definitions). The golden
         // registers them the way the apps do for a shared program, through the reference
         // engine's own CanvasRenderer.registerPortableEffect; the candidate uses the adapter's
@@ -368,7 +375,9 @@
           if (reference) await reference.registerPortableEffect(definition)
           else await registerPortableEffectInstance(definition)
         }
-        const graph = compileGraph(dsl)
+        const graph = legacy && mode === 'candidate'
+          ? await engine.compileDsl(dsl, { legacyShadersProvider: { 1: '/vendor/noisemaker-legacy' } })
+          : compileGraph(dsl)
 
         let pipeline
         let readback

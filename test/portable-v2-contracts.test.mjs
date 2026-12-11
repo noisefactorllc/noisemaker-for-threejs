@@ -186,14 +186,22 @@ test('registerEffectInstance honors explicit starter flag, object-keyed passes, 
   }, allChoices)
   assert.equal(core.starters.has('points.flowTest'), false)
 
-  // Explicit starter: false overrides empty pass inputs
-  await registerEffectInstance(core, 'filter', 'explicitNonStarter', {
-    func: 'explicitNonStarter',
+  // A catalog effect's starter: false does not stop pass inference, as in upstream
+  // CanvasRenderer (mixer/channelCombine reads only its surface parameters).
+  await registerEffectInstance(core, 'filter', 'declaredNonStarter', {
+    func: 'declaredNonStarter',
     starter: false,
     globals: {},
     passes: [{ program: 'main', inputs: {}, outputs: { color: 'outputTex' } }],
   }, allChoices)
-  assert.equal(core.starters.has('filter.explicitNonStarter'), false)
+  assert.equal(core.starters.has('filter.declaredNonStarter'), true)
+  await registerEffectInstance(core, 'filter', 'declaredNonStarterWithInput', {
+    func: 'declaredNonStarterWithInput',
+    starter: false,
+    globals: {},
+    passes: [{ program: 'main', inputs: { src: 'inputTex' }, outputs: { color: 'outputTex' } }],
+  }, allChoices)
+  assert.equal(core.starters.has('filter.declaredNonStarterWithInput'), false)
 
   // Private feedback resources (selfTex, feedback) are not incoming pipeline inputs:
   // admitted Portable v2 feedback-only generators remain starters unless starter: false is explicit.

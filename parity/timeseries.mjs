@@ -20,6 +20,7 @@ import { spawnSync } from 'node:child_process'
 import { parityBrowserConfig } from './launch-args.mjs'
 import { startLoopbackServer } from './loopback-server.mjs'
 import { captureMismatch, expectedCaptures, samplePassed } from './timeseries-captures.mjs'
+import { LEGACY_VERSION, legacySource, routeOf } from './fixture-routing.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
@@ -47,10 +48,21 @@ function loadCase(raw) {
   const capture = Number(raw.capture ?? 300)
   const captures = expectedCaptures(frames, capture)
   if (captures < 1) throw new Error(`${basename(dslPath)}: ${frames} frames with a capture every ${capture} frames capture no frame`)
+  const name = basename(dslPath).replace(/\.dsl$/, '')
+  const dsl = readFileSync(dslPath, 'utf8')
+  // The fixture's lane at the pinned engine (parity/fixture-routing.mjs).
+  const route = routeOf(name)
+  if (route.lane === 'legacy') {
+    const pinned = join(repoRoot, 'vendor', 'noisemaker-legacy', 'VERSION')
+    const have = existsSync(pinned) ? readFileSync(pinned, 'utf8').trim() : null
+    if (have !== LEGACY_VERSION) throw new Error(`${name}: the legacy-edition lane needs the ${LEGACY_VERSION} archive (run: bash parity/fetch-legacy.sh)`)
+  }
   return {
     dslPath,
-    name: basename(dslPath).replace(/\.dsl$/, ''),
-    dsl: readFileSync(dslPath, 'utf8'),
+    name,
+    dsl,
+    route,
+    candidateDsl: route.lane === 'legacy' ? legacySource(dsl) : dsl,
     frames,
     capture,
     captures,
@@ -126,7 +138,9 @@ function toPng(flat, size) {
 }
 
 async function runMode(browser, port, mode, testCase) {
-  const { dsl, size, frames, capture, loopFrames, inject, effects } = testCase
+  const { size, frames, capture, loopFrames, inject, effects } = testCase
+  const dsl = mode === 'candidate' ? testCase.candidateDsl : testCase.dsl
+  const lane = testCase.route.lane
   // newPage is the last unbounded browser call: a wedged browser (poisoned
   // Windows SwiftShader GPU process, shard 47of48 runner losses) can hang it
   // forever — beyond the evaluate watchdog, the launch/goto timeouts, and the
@@ -166,7 +180,7 @@ async function runMode(browser, port, mode, testCase) {
     res = await Promise.race([
       page.evaluate(
         async (a) => { try { return await window.__nm_timeseries(a) } catch (e) { return { error: (e && e.message) || JSON.stringify(e) || String(e), stack: e && e.stack } } },
-        { dsl, mode, size, frames, captureEvery: capture, loopFrames, inject, effects }
+        { dsl, mode, lane, size, frames, captureEvery: capture, loopFrames, inject, effects }
       ),
       new Promise((resolve, reject) => {
         timer = setTimeout(() => reject(new Error(`${mode}: timed out after ${evalTimeoutMs}ms\n${timeoutMsgs()}`)), evalTimeoutMs)
@@ -192,10 +206,24 @@ async function runMode(browser, port, mode, testCase) {
 }
 
 async function runCase(browser, port, testCase) {
-    const { name, frames, capture, size, loopFrames } = testCase
+    const { name, frames, capture, size, loopFrames, route } = testCase
+    // An excluded-experimental case needs an experimental input: it renders
+    // nothing and is not a pass.
+    if (route.lane === 'excluded') {
+      process.stdout.write(`[ts] ${name}: EXCLUDED-EXPERIMENTAL ${route.reason}\n`)
+      return true
+    }
+    // A refused program renders nothing: the port must refuse it as the
+    // reference does. A mismatch throws and fails the case.
+    if (route.lane === 'refusal') {
+      const { checkRefusal } = await import('./refusal-check.mjs')
+      process.stdout.write(`PARITY-REFUSAL ${JSON.stringify(await checkRefusal(name, testCase.dsl, route.refusal))}\n`)
+      process.stdout.write(`[ts] ${name}: REFUSAL-CHECK passed\n`)
+      return true
+    }
     const outDir = join(repoRoot, 'parity', 'out', `ts_${name}`)
     mkdirSync(outDir, { recursive: true })
-    process.stderr.write(`[ts] ${name}: ${frames} frames, capture every ${capture}, size ${size}, loop ${loopFrames}\n`)
+    process.stderr.write(`[ts] ${name}: ${frames} frames, capture every ${capture}, size ${size}, loop ${loopFrames}, lane ${route.lane}\n`)
     const golden = await runMode(browser, port, 'golden', testCase)
     process.stderr.write(`[ts] ${name} golden: ${golden.length} captures\n`)
     const candidate = await runMode(browser, port, 'candidate', testCase)

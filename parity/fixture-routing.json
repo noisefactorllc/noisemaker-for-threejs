@@ -1,0 +1,49 @@
+{
+  "legacyEdition": {
+    "version": "1.5.48",
+    "cases": [
+      "caustic",
+      "cnd_caustic",
+      "cnd_moodscape",
+      "cnd_noise3d",
+      "moodscape",
+      "noise3d",
+      "splat"
+    ]
+  },
+  "migrated": [
+    "cellNoise",
+    "cellRefract",
+    "cnd_noise",
+    "cnd_shapes",
+    "coalesce",
+    "composite",
+    "kaleido",
+    "refract",
+    "shapes",
+    "QtmhUg",
+    "bbPVig"
+  ],
+  "refusals": {
+    "solid": {
+      "revision": {
+        "from": 0,
+        "to": 9
+      },
+      "report": [],
+      "codes": [
+        "S002",
+        "S009"
+      ]
+    }
+  },
+  "excludedExperimental": {
+    "heightGrid_billboard": "camera(pos: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)",
+    "heightGrid_billboard_alpha": "camera(pos: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)",
+    "heightGrid_pointsRender_perspective": "camera(pos: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fov: 70, height: 2)",
+    "mesh": "camera(pos: [0, 0, 10], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)",
+    "awB68w": "camera(pos: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)",
+    "bcmaJw": "camera(pos: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)",
+    "t-AMiQ": "camera(pos: [0, 0, 2], target: [0, 0, 0], up: [0, 1, 0], fov: 60, height: 2)"
+  }
+}

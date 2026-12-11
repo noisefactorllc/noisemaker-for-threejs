@@ -18,7 +18,7 @@ const sourcePosition = (source, line, column) => {
 }
 
 test('compileGraph produces a GLSL render graph for solid', { skip }, () => {
-  const g = eng.compileGraph('search synth\nsolid(0.2, 0.6, 0.9).write(o0)\nrender(o0)')
+  const g = eng.compileGraph('search synth\nsolid(color: [0.2, 0.6, 0.9]).write(o0)\nrender(o0)')
   assert.ok(Array.isArray(g.passes) && g.passes.length >= 1, 'has passes')
   assert.ok(g.programs && typeof g.programs === 'object', 'has programs')
   assert.ok(g.renderSurface, 'has a render surface')
@@ -940,7 +940,7 @@ test('valid subchains preserve permissive arguments, defaults, and compiled op e
     assert.deepEqual(result.plans[0].chain, [
       { op: '_read', args: { tex: { kind: 'output', name: 'o0' } }, from: null, temp: 0, builtin: true },
       { op: '_subchain_begin', args: { name, id }, from: 0, temp: 1, builtin: true },
-      { op: 'filter.invert', args: { mode: 0 }, from: 1, temp: 2 },
+      { op: 'filter.invert', args: { mode: 0 }, from: 1, temp: 2, occurrence: 'invert_1', keyName: 'invert_1' },
       { op: '_subchain_end', args: { name, id }, from: 2, temp: 3, builtin: true },
       { op: '_write', args: { tex: { kind: 'output', name: 'o1' } }, from: 3, temp: 4, builtin: true }
     ])

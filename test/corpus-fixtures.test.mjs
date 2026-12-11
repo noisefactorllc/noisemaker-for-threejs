@@ -5,6 +5,7 @@ import { basename, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { bootEngine } from '../vendor/engine.mjs'
+import { routeOf } from '../parity/fixture-routing.mjs'
 
 // Every corpus fixture must compile with the REFERENCE engine, so the corpus gate compares
 // renders instead of excusing compile failures. A shared program that calls user.* effects
@@ -44,6 +45,10 @@ test('every corpus fixture compiles with the reference engine', { skip }, async 
   const registered = new Map()
   const failures = []
   for (const name of fixtures) {
+    // Routed fixtures (parity/fixture-routing.mjs): an excluded-experimental case
+    // renders nothing, and a migrated case compiles its migrate() output.
+    const { lane } = routeOf(name)
+    if (lane === 'excluded') continue
     try {
       for (const effect of sidecar(name)?.effects || []) {
         const func = effect.func ?? effect.name
@@ -55,7 +60,8 @@ test('every corpus fixture compiles with the reference engine', { skip }, async 
         await reference.registerPortableEffect(effect)
         registered.set(func, effect)
       }
-      const graph = compileGraph(readFileSync(join(corpusDir, `${name}.dsl`), 'utf8'))
+      const source = readFileSync(join(corpusDir, `${name}.dsl`), 'utf8')
+      const graph = compileGraph(lane === 'migrated' ? core.migrate(source).source : source)
       assert.ok(Array.isArray(graph.passes) && graph.passes.length > 0, `${name}: no passes`)
     } catch (error) {
       const first = error?.diagnostics?.[0]

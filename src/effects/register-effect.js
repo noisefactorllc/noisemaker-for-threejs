@@ -230,9 +230,12 @@ export async function registerEffectInstance (core, ns, eff, instance, allChoice
   }
 
   const passList = normalizePassList(instance.passes)
-  const isStarter = typeof instance.starter === 'boolean'
-    ? instance.starter
-    : !(passList.some((p) =>
+  // Upstream CanvasRenderer registers a catalog effect as a starter from its manifest
+  // flag or by pass inference (registerStarterOpForEffect, isStarterEffect), so a
+  // declared starter: false does not stop inference. Only a Portable definition
+  // (registerPortableEffect below) may opt out.
+  const isStarter = instance.starter === true ||
+    !(passList.some((p) =>
       p?.inputs && Object.values(p.inputs).some((v) => PIPELINE_INPUTS.includes(v))))
   if (isStarter && core.registerStarterOps) core.registerStarterOps([`${ns}.${func}`])
 
@@ -342,11 +345,9 @@ export async function registerPortableEffect (core, definition) {
       fail(`choices for ${key} must map names to ${spec.type === 'string' ? 'strings' : 'numbers'} or null`)
     }
   }
-  // Under 1.x bundles (without normalizePortableDefinition), paramAliases are retired on Portable
-  // definitions; on 2.x bundles, normalizePortableDefinition owns the admission rule.
-  if (typeof core.normalizePortableDefinition !== 'function' && definition.paramAliases !== undefined) {
-    fail('paramAliases is no longer supported')
-  }
+  // paramAliases are retired on every Portable definition (upstream CanvasRenderer
+  // registerPortableEffect refuses them after normalization).
+  if (definition.paramAliases !== undefined) fail('paramAliases is no longer supported')
   for (const field of ['outputTex', 'outputTex3d', 'outputGeo', 'outputXyz', 'outputVel', 'outputRgba']) {
     if (definition[field] !== undefined && !hasSource(definition[field])) fail(`${field} must be a nonempty texture name`)
   }

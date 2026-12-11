@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -71,6 +71,10 @@ async function buildStableCore() {
   await writeFile(registryURL, registryText)
   const { SURFACE } = await import(registryURL.href)
   const excluded = new Set(Object.keys(SURFACE.modules).map(path => `shaders/src/${path}`))
+  // A previous derivation can leave files behind, and the bundler then reads a
+  // module the lock never reviewed. Start from an empty tree so the output
+  // holds exactly the locked inputs.
+  await rm(new URL('stable-source/', out), { recursive: true, force: true })
   const inputs = {}
   const entry = [
     "export * from './stable-source/shaders/src/index.js'",

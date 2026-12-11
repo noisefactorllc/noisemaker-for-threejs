@@ -7,7 +7,7 @@ import { bootEngine } from '../vendor/engine.mjs'
 // Port of the fieldTex leg of upstream shaders/tests/test_param_aliases.js
 // (noisemaker 27a2b58..d0ed94ae) onto the PUBLISHED engine bundle. Upstream restores
 // `fieldTex` as a deprecated alias for `heightTex` on points/flow, points/physarum and
-// points/dla, warned with S007 until 2027-06-01. The adapter executes the served bundle
+// points/dla, warned with S007 until 2028-06-01. The adapter executes the served bundle
 // verbatim; the bundle registers the alias through CanvasRenderer.registerEffectWithRuntime,
 // so the loader must route built-in instances carrying alias metadata through it.
 // Skips cleanly when the engine isn't fetched yet.
@@ -20,12 +20,12 @@ const DSL = (eff, param) =>
   `search synth, points\nnoise().write(o1)\nnoise().${eff}(${param}: read(o1)).write(o0)\nrender(o0)`
 
 for (const effect of ['flow', 'dla', 'physarum']) {
-  test(`${effect} accepts fieldTex as a deprecated alias for heightTex until 2027-06-01`, { skip }, () => {
+  test(`${effect} accepts fieldTex as a deprecated alias for heightTex until 2028-06-01`, { skip }, () => {
     const aliased = core.compile(DSL(effect, 'fieldTex'))
     assert.ok(!aliased.diagnostics.some(d => d.severity === 'error'), JSON.stringify(aliased.diagnostics))
     const warning = aliased.diagnostics.find(d => d.code === 'S007')
     assert.match(warning?.message || '',
-      /param 'fieldTex' is deprecated, use 'heightTex' instead\. Aliases will be removed on 2027-06-01\./)
+      /param 'fieldTex' is deprecated, use 'heightTex' instead\. Aliases will be removed on 2028-06-01\./)
     const canonical = core.compile(DSL(effect, 'heightTex'))
     assert.ok(!canonical.diagnostics.some(d => d.code === 'S007'), JSON.stringify(canonical.diagnostics))
     const aliasedStep = aliased.plans.flatMap(p => p.chain).find(s => s.op === `points.${effect}`)

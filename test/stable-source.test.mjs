@@ -5,6 +5,7 @@ import test from 'node:test'
 import { bootEngine } from '../vendor/engine.mjs'
 import { applyPatch } from '../vendor/build-stable-core.mjs'
 import { bootCore, registerEffectInstance, finalizeEnums } from '../src/effects/register-effect.js'
+import { routeOf } from '../parity/fixture-routing.mjs'
 
 const { core: candidate, compileGraph } = await bootEngine()
 const reference = await import('../vendor/noisemaker/noisemaker-shaders-reference.esm.js')
@@ -39,7 +40,14 @@ test('stable fixture graphs agree with the independent published compiler', () =
   const retired = new Set(['bc.dsl', 'hs.dsl', 'colorspace.dsl'])
   for (const name of readdirSync(directory).filter(name => name.endsWith('.dsl') && !retired.has(name))) {
     const source = readFileSync(new URL(name, directory), 'utf8')
-    assert.deepEqual(canonicalGraph(compileGraph(source)), canonicalGraph(reference.compileGraph(source)), name)
+    // Routed fixtures (parity/fixture-routing.mjs): a migrated fixture compiles
+    // each engine's own migrate() output. The legacy-edition, excluded and
+    // refused fixtures do not compile at the pin; test/fixture-routing.test.mjs
+    // checks them.
+    const { lane } = routeOf(name.slice(0, -'.dsl'.length))
+    if (lane === 'legacy' || lane === 'excluded' || lane === 'refusal') continue
+    const own = core => lane === 'migrated' ? core.migrate(source).source : source
+    assert.deepEqual(canonicalGraph(compileGraph(own(candidate))), canonicalGraph(reference.compileGraph(own(reference))), name)
   }
 })
 

@@ -13,7 +13,9 @@ set -uo pipefail
 cd "$(dirname "$0")/.."
 
 CORE="vendor/noisemaker/noisemaker-shaders-core.esm.js"
-if [ ! -f "$CORE" ]; then
+WANT_VERSION="$(node -p "require('./vendor/engine-source.json').version" 2>/dev/null || true)"
+HAVE_VERSION="$(node -p "require('./vendor/noisemaker/deployment-meta.json').version" 2>/dev/null || true)"
+if [ ! -f "$CORE" ] || [ -z "$WANT_VERSION" ] || [ "$WANT_VERSION" != "$HAVE_VERSION" ]; then
   bash vendor/fetch.sh
 fi
 if [ ! -f "$CORE" ]; then
