@@ -5,7 +5,7 @@
   "overrides": {
     "shaders/src/lang/parser.js": {
       "inputSha256": "09a564b472bfdd9f7b85dc018bd4c82c7595235e301b4173c568ac580d35a2b3",
-      "outputSha256": "e41a4d407e312c4514c5b0c45635ddb0bdaba4d2dc5c02640fc147979923ee53"
+      "outputSha256": "03532495907c5ce99b88d999c64b515e98f673bc0bbd424c8e4494818751e533"
     },
     "shaders/src/lang/validator.js": {
       "inputSha256": "f6e4f00c19eb1dd7e8a5e2392da2c32fa7b1e09342509a2cc188a8b57050337c",

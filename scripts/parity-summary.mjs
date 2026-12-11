@@ -108,6 +108,7 @@ const PROGRAM_CASE_BY_KEY = {
   'synth3d/flythrough3d': 'synth3d_flythrough3d',
   'synth3d/fractal3d': 'synth3d_fractal3d',
   'synth3d/heightmap3d': 'heightmap3d_landscape',
+  'synth3d/noise3d': 'synth3d_noise',
   'synth3d/reactionDiffusion3d': 'synth3d_reactionDiffusion3d',
   'synth3d/shape3d': 'synth3d_shape3d',
   'filter3d/palette3d': 'filter3d_palette3d',
@@ -137,8 +138,8 @@ const PROGRAM_CASE_BY_KEY = {
 // corpus) whose DSL text invokes the program. A manifest program with none of
 // these is reported missing so a renderable authority addition can never be
 // silently omitted from the whole-port scope. Only a fixture that renders
-// pixels covers a program: an excluded-experimental case or a refusal check
-// does not.
+// pixels with the current catalog covers a program: an excluded-experimental
+// case, a refusal check or a legacy-edition (1.x) case does not.
 export function auditAuthority({
   manifest = JSON.parse(readFileSync(join(root, 'vendor', 'noisemaker', 'effects', 'manifest.json'), 'utf8')),
   programIds = new Set(readdirSync(progDir).filter((f) => f.endsWith('.dsl')).map((f) => basename(f, '.dsl'))),
@@ -155,7 +156,7 @@ export function auditAuthority({
 } = {}) {
   const covered = []
   const missing = []
-  const renders = (id) => !['excluded', 'refusal'].includes(route(id).lane)
+  const renders = (id) => !['excluded', 'refusal', 'legacy'].includes(route(id).lane)
   const keys = Object.keys(manifest).filter((k) => manifest[k].glsl)
   for (const key of keys.sort()) {
     const name = key.split('/')[1]

@@ -6,7 +6,7 @@ import { bootEngine } from '../vendor/engine.mjs'
 const { core, compileGraph, Pipeline, Backend } = await bootEngine()
 
 test('element ids round-trip without becoming shader uniforms', () => {
-  for (const argumentsText of ['#336699, 1, _id: "color"', '_id: "color", #336699, 1']) {
+  for (const argumentsText of ['color: #336699, alpha: 1, _id: "color"', '_id: "color", color: #336699, alpha: 1']) {
     const source = `search synth\nsolid(${argumentsText}).write(o0, _id: "output")\nrender(o0)`
     const compiled = core.compile(source)
     assert.deepEqual(compiled.diagnostics, [])
@@ -17,6 +17,24 @@ test('element ids round-trip without becoming shader uniforms', () => {
     assert.deepEqual(again.plans[0].chain.map(step => step.args), compiled.plans[0].chain.map(step => step.args))
     for (const pass of compileGraph(source).passes) assert.ok(!Object.hasOwn(pass.uniforms || {}, '_id'))
   }
+})
+
+// lang.mixedArguments is experimental (upstream stability.js). The stable core mixes
+// only in use(expr, kwarg...), midi() and audio(); an element keyword after a
+// positional argument is a mixed call like any other.
+test('only use, midi and audio mix positional and keyword arguments', () => {
+  const edge = 'part edgePass {\n    .edge(amount: randInt(1, 3))\n}\n'
+  const cell = 'part cellBase {\n    let scale = randInt(40, 90)\n    cell(scale: scale)\n}\n'
+  for (const source of [
+    `search synth, filter\n${edge}noise().use(edgePass, _seed: 12).write(o0)`,
+    `search synth, filter\n${cell}use(cellBase, scale: 70).write(o0)`,
+  ]) assert.deepEqual(core.compile(source).diagnostics, [], source)
+  for (const source of [
+    'search synth\nread(o1, _id: "input").write(o0)',
+    'search synth\nnoise(1, _skip: true).write(o0)',
+    'search synth\nsolid(#336699, 1, _id: "color").write(o0)',
+    'search synth\nnoise(seed: 2, 1).write(o0)',
+  ]) assert.throws(() => core.compile(source), /Cannot mix positional and keyword arguments/, source)
 })
 
 test('stored positional colors retain indexed binding under keyword overrides', () => {

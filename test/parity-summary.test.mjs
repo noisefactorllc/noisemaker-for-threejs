@@ -217,12 +217,12 @@ test('auditAuthority: a stale composite map entry is missing, not silently cover
   assert.deepEqual(a.missing, ['render/renderCubemap3d'])
 })
 
-test('auditAuthority: an excluded or refused fixture covers nothing', () => {
-  const manifest = { 'render/meshRender': { glsl: { render: { f: 1, v: 1 } } }, 'synth/solid': { glsl: { solid: 'combined' } } }
-  const route = (id) => ({ mesh: { lane: 'excluded' }, solid: { lane: 'refusal' }, cx: { lane: 'excluded' } })[id] ?? { lane: 'standard' }
-  const excluded = mod.auditAuthority({ manifest, programIds: new Set(['mesh', 'solid']), corpusIds: ['cx'], fixtureText: () => 'noise().meshRender().write(o0)\n', route })
-  assert.deepEqual(excluded.missing, ['render/meshRender', 'synth/solid'])
-  const pixel = mod.auditAuthority({ manifest, programIds: new Set(['mesh_default_view', 'solid_color']), corpusIds: [], fixtureText: () => null, route })
+test('auditAuthority: an excluded, refused or legacy-edition fixture covers nothing', () => {
+  const manifest = { 'render/meshRender': { glsl: { render: { f: 1, v: 1 } } }, 'synth/solid': { glsl: { solid: 'combined' } }, 'synth3d/noise3d': { glsl: { noise3d: 'combined' } } }
+  const route = (id) => ({ mesh: { lane: 'excluded' }, solid: { lane: 'refusal' }, cx: { lane: 'excluded' }, noise3d: { lane: 'legacy' } })[id] ?? { lane: 'standard' }
+  const excluded = mod.auditAuthority({ manifest, programIds: new Set(['mesh', 'solid', 'noise3d']), corpusIds: ['cx'], fixtureText: () => 'noise().meshRender().write(o0)\n', route })
+  assert.deepEqual(excluded.missing, ['render/meshRender', 'synth/solid', 'synth3d/noise3d'])
+  const pixel = mod.auditAuthority({ manifest, programIds: new Set(['mesh_default_view', 'solid_color', 'synth3d_noise']), corpusIds: [], fixtureText: () => null, route })
   assert.deepEqual(pixel.missing, [])
 })
 
