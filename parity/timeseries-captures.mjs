@@ -19,17 +19,25 @@ export function captureMismatch (expected, golden, candidate) {
   return null
 }
 
-// The frame of the first capture with no lit color channel, or null when every
-// capture has one. The live media fixtures are lit everywhere, so a black golden
-// is an input that never reached the texture. Two black sides would compare equal.
-export function blackCapture (captures) {
-  const black = captures.find(({ data }) => {
-    for (let i = 0; i < data.length; i += 4) {
-      if (data[i] > 0 || data[i + 1] > 0 || data[i + 2] > 0) return false
+// A capture's float channel as the byte its PNG holds.
+export function captureByte (value) {
+  return Math.max(0, Math.min(255, Math.round(value * 255)))
+}
+
+// The frame of the first capture whose pixels all hold one color, or null when
+// every capture varies. The live media fixtures vary across the frame, so a flat
+// golden (black or not) shows no image. Two flat sides would compare equal.
+// Alpha is not an image, so it does not count.
+export function flatCapture (captures) {
+  const flat = captures.find(({ data }) => {
+    for (let i = 4; i < data.length; i += 4) {
+      for (let c = 0; c < 3; c++) {
+        if (captureByte(data[i + c]) !== captureByte(data[c])) return false
+      }
     }
     return true
   })
-  return black ? black.frame : null
+  return flat ? flat.frame : null
 }
 
 // A capture passes only when parity/compare.py exits 0 and prints its [PASS]

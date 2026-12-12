@@ -20,7 +20,7 @@ import { spawnSync } from 'node:child_process'
 import { parityBrowserConfig } from './launch-args.mjs'
 import { startLoopbackServer } from './loopback-server.mjs'
 import { serveFile } from './serve-file.mjs'
-import { blackCapture, captureMismatch, expectedCaptures, samplePassed } from './timeseries-captures.mjs'
+import { captureByte, captureMismatch, expectedCaptures, flatCapture, samplePassed } from './timeseries-captures.mjs'
 import { LEGACY_VERSION, legacySource, routeOf } from './fixture-routing.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -129,7 +129,7 @@ function encodePng(w,h,rgba){const sig=Buffer.from([137,80,78,71,13,10,26,10]);c
 
 function toPng(flat, size) {
   const rgba8 = new Uint8Array(size * size * 4)
-  for (let i = 0; i < flat.length; i++) rgba8[i] = Math.max(0, Math.min(255, Math.round(flat[i] * 255)))
+  for (let i = 0; i < flat.length; i++) rgba8[i] = captureByte(flat[i])
   const top = Buffer.alloc(size * size * 4)
   for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
     const s = ((size - 1 - y) * size + x) * 4, d = (y * size + x) * 4
@@ -234,9 +234,9 @@ async function runCase(browser, port, testCase) {
       process.stdout.write(`[FAIL] ${name}: ${mismatch}\n`)
       return false
     }
-    const black = (testCase.inject?.imageLive || testCase.inject?.videoLive) ? blackCapture(golden) : null
-    if (black !== null) {
-      process.stdout.write(`[FAIL] ${name}@f${black}: the golden capture is black\n`)
+    const flat = (testCase.inject?.imageLive || testCase.inject?.videoLive) ? flatCapture(golden) : null
+    if (flat !== null) {
+      process.stdout.write(`[FAIL] ${name}@f${flat}: the golden capture is one flat color\n`)
       return false
     }
 
