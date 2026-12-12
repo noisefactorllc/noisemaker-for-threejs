@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
-import { captureMismatch, expectedCaptures, samplePassed } from '../parity/timeseries-captures.mjs'
+import { blackCapture, captureMismatch, expectedCaptures, samplePassed } from '../parity/timeseries-captures.mjs'
 
 // parity/timeseries.mjs compares every captured frame of a case. A case that
 // captures nothing, a golden or candidate run that returns fewer or more
@@ -36,6 +36,19 @@ test('only a full, equal set of captures can be compared', () => {
   assert.match(captureMismatch(2, two, two.slice(0, 1)), /candidate 1/)
   assert.match(captureMismatch(2, two.slice(0, 1), two), /golden returned 1/)
   assert.match(captureMismatch(2, two, [...two, { frame: 30 }]), /candidate 3/)
+})
+
+test('a black golden capture is named by its frame', () => {
+  const lit = { frame: 10, data: [0, 0, 0, 1, 0, 0.4, 0, 1] }
+  const black = { frame: 20, data: [0, 0, 0, 1, 0, 0, 0, 1] }
+  assert.equal(blackCapture([lit, { ...lit, frame: 20 }]), null)
+  assert.equal(blackCapture([lit, black]), 20)
+  assert.equal(blackCapture([{ ...black, frame: 10 }, lit]), 10)
+})
+
+test('the driver rejects a black golden for live media', () => {
+  const driver = readFileSync(new URL('../parity/timeseries.mjs', import.meta.url), 'utf8')
+  assert.match(driver, /inject\?\.imageLive \|\| testCase\.inject\?\.videoLive\) \? blackCapture\(golden\) : null/)
 })
 
 test('a capture passes only with the compare verdict for its own label', () => {

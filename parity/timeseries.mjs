@@ -11,7 +11,7 @@
 //        [--loop 600] [--py <python>]
 //        node timeseries.mjs --batch-manifest <json> [--py <python>]
 
-import { readFileSync, writeFileSync, createReadStream, existsSync, statSync, mkdirSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, statSync, mkdirSync } from 'node:fs'
 import { dirname, resolve, basename, join, extname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
@@ -19,7 +19,8 @@ import { deflateSync } from 'node:zlib'
 import { spawnSync } from 'node:child_process'
 import { parityBrowserConfig } from './launch-args.mjs'
 import { startLoopbackServer } from './loopback-server.mjs'
-import { captureMismatch, expectedCaptures, samplePassed } from './timeseries-captures.mjs'
+import { serveFile } from './serve-file.mjs'
+import { blackCapture, captureMismatch, expectedCaptures, samplePassed } from './timeseries-captures.mjs'
 import { LEGACY_VERSION, legacySource, routeOf } from './fixture-routing.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -118,7 +119,7 @@ function startServer(pageInitScript) {
       rq.end(html.replace('<head>', `<head>\n    <script>${pageInitScript}</script>`))
       return
     }
-    createReadStream(p).pipe(rq)
+    serveFile(req, rq, p)
   }))
 }
 
@@ -231,6 +232,11 @@ async function runCase(browser, port, testCase) {
     const mismatch = captureMismatch(testCase.captures, golden, candidate)
     if (mismatch) {
       process.stdout.write(`[FAIL] ${name}: ${mismatch}\n`)
+      return false
+    }
+    const black = (testCase.inject?.imageLive || testCase.inject?.videoLive) ? blackCapture(golden) : null
+    if (black !== null) {
+      process.stdout.write(`[FAIL] ${name}@f${black}: the golden capture is black\n`)
       return false
     }
 

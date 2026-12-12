@@ -19,6 +19,19 @@ export function captureMismatch (expected, golden, candidate) {
   return null
 }
 
+// The frame of the first capture with no lit color channel, or null when every
+// capture has one. The live media fixtures are lit everywhere, so a black golden
+// is an input that never reached the texture. Two black sides would compare equal.
+export function blackCapture (captures) {
+  const black = captures.find(({ data }) => {
+    for (let i = 0; i < data.length; i += 4) {
+      if (data[i] > 0 || data[i + 1] > 0 || data[i + 2] > 0) return false
+    }
+    return true
+  })
+  return black ? black.frame : null
+}
+
 // A capture passes only when parity/compare.py exits 0 and prints its [PASS]
 // verdict with a measured max-abs-diff for this capture's own label. An exit 0
 // with no verdict (a stand-in interpreter, or nothing compared) fails.

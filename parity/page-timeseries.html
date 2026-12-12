@@ -179,11 +179,12 @@
           video.onloadeddata = res
           video.onerror = () => rej(new Error('video failed to load: ' + inject.videoLive.url))
         })
-        await new Promise((res, rej) => {
-          video.onseeked = res
-          video.onerror = () => rej(new Error('video failed to seek: ' + inject.videoLive.url))
-          video.currentTime = inject.videoLive.seek ?? 0
-        })
+        video.onerror = null
+        const { presentVideoFrame } = await import('/parity/video-frame.mjs')
+        await presentVideoFrame(video, inject.videoLive)
+        // media maps the input by imageSize. At its 1024 default a 128 px capture
+        // samples a flat corner of this frame, so a flip or a shift would not show.
+        pipeline.setUniform('imageSize', [video.videoWidth, video.videoHeight])
         for (const id of await externalInputIds(pipeline))
           pipeline.backend.updateTextureFromSource(id, video, { flipY: true })
       }
