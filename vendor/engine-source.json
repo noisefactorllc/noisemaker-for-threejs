@@ -1,15 +1,15 @@
 {
-  "version": "2.0.0-pre.22",
-  "source": "74aae7c5dd3a641a74131651a82104897d57e2dc",
-  "baseline": "74aae7c5dd3a641a74131651a82104897d57e2dc",
+  "version": "2.0.0-pre.23",
+  "source": "50d8877f11a9870994274e0213eebb9b06729733",
+  "baseline": "50d8877f11a9870994274e0213eebb9b06729733",
   "overrides": {
     "shaders/src/lang/parser.js": {
       "inputSha256": "09a564b472bfdd9f7b85dc018bd4c82c7595235e301b4173c568ac580d35a2b3",
       "outputSha256": "03532495907c5ce99b88d999c64b515e98f673bc0bbd424c8e4494818751e533"
     },
     "shaders/src/lang/validator.js": {
-      "inputSha256": "f6e4f00c19eb1dd7e8a5e2392da2c32fa7b1e09342509a2cc188a8b57050337c",
-      "outputSha256": "2e522bcbe15994dae59eb42f82bb2dc029238e63dac6276f96c40c34108a141b"
+      "inputSha256": "00db788820ad7ac3335a47f2de21fd5d4cc678f9d54645343ccfd827923f26d0",
+      "outputSha256": "0d00c58e5cf72b7c1119fbb761175fa4421e6b248c68a3349fb1ab8a2d75fec6"
     },
     "shaders/src/scene/camera-contract.js": {
       "inputSha256": "f537fdff39a19e83fd023f5efa83e9ccb48f975f1e122643ef65840e288f2c42",
@@ -28,16 +28,16 @@
       "outputSha256": "e533550f828658f00d9493cd432e44295ec02403b4a78e00479623b9fe8b1bd5"
     },
     "shaders/src/runtime/pipeline.js": {
-      "inputSha256": "b4943bdcb03bd24803acbf6da4f7304f4c031d1091f1bf92ff13ec77ce82fc00",
-      "outputSha256": "8bfe64de682a972842c6ce926e44e4b914619e83939bf5739901f44a79ce5476"
+      "inputSha256": "29a337c850ad0f7f7c47043863c7c008af700304c3c9199c8af586cee5bf3ec6",
+      "outputSha256": "54492202232b21a5b2c8208a47296a91dfd47dc3b8788ece47d48e4fbd8ffd72"
     },
     "shaders/src/runtime/tiling.js": {
       "inputSha256": "da4cbcdcec503488edfdc1bce1b7a26ef69cdec23e93aace10590cfb0765cb6d",
       "outputSha256": "685af08742a2b42fed8903d9850f64e8b27a14c771aa2626495359f013923575"
     },
     "shaders/src/renderer/canvas.js": {
-      "inputSha256": "81ee092f142f046f366f5fdfd238264b2cddb504ad6b3daa58de8c3b9a0cf894",
-      "outputSha256": "2b30c418aa1640c84d3b989114a3dd9adefb3fd95f4c0716d3488cd03b5644d1"
+      "inputSha256": "5f24581b421e6299fdf084b5a4678367876510e38c6cd90a24c0bf2e87766454",
+      "outputSha256": "90051b069b11c907603258ab59e8f44710dea4f1f1dc98fa2849903c77bf7508"
     }
   },
   "inputs": {
@@ -46,14 +46,14 @@
     "demo/shaders/lib/dsl-utils.js": "ada87b6b6c406c3aa6431b637fee9cabb237d7485eea81ed83975ce552986530",
     "demo/shaders/lib/effect-select.js": "a3c145dd0320e4729117660fdb2c10e6f7e410c0c66ceccd80b542af724a6c9f",
     "demo/shaders/lib/emitter.js": "dd1f25a6f29218eea57b6c6df84c7953f72efabccf5ff1ed7d9fcd33c8e55c62",
-    "demo/shaders/lib/program-state.js": "c711220b130210b210d301c482fb47d0e0ea01a85b2efce64a31ac86c219045c",
+    "demo/shaders/lib/program-state.js": "f25017c9cb8c458e4c27be21090ddd9635fabf999c8b5d50819410d251951833",
     "demo/shaders/lib/toggle-switch.js": "0034a863c79f14941e643457009108595d23b7433ce356a98e1a4f4b3809998b",
     "shaders/src/cpu/wormTracer.js": "c6139d1731afce7960d21c6396914739d4717129bc009982a8eba1a89cf869cb",
     "shaders/src/geometry/geometry.js": "17c20516c7c7f9c680abd3a8d2b28acbe102e8afcb0c79ff0f5ac5038e8f408e",
     "shaders/src/index.js": "fd1ce433645c52c2ca5cbd9b0296df89db9e967d5bbf7dbc1c9358aa4d96d81f",
     "shaders/src/lang/argValues.js": "3b48522c60aa0422b334e68a12534b61c393d9a8295c79d6142888f4a22a32ce",
     "shaders/src/lang/diagnostics.js": "695cb5903a07c21a9e74af3b95428453b0b4dcca7523fdd8a6c866409f8678a1",
-    "shaders/src/lang/discrete-int.js": "34400dc2b87332f156f7e045e4eb55b1df3c7e7fd541dd2fb0b6bf2f9745f16d",
+    "shaders/src/lang/discrete-int.js": "c2186c76ef9b4c5cc4f56618e58691ccd9ce32316e17f0d80370d32ab7367cc3",
     "shaders/src/lang/draws.js": "e083a3718ddb745c404bdd3052bb307a3679cca41d992ce77af8d00816d54148",
     "shaders/src/lang/effectAliases.js": "576bd8a45a6186686c20e0e02151f9906255625e6fa5055d1e57519d78508d84",
     "shaders/src/lang/enumPaths.js": "e924826f6faaf4fa87da0d5640ca6f1acde141b7724461120a11f2deccb82a4b",
@@ -71,8 +71,8 @@
     "shaders/src/lang/std_enums.js": "993093f93415a5d7bbf645bf72ac4787467e2b7118aaf79814c578d6f09d5fea",
     "shaders/src/lang/stringLiterals.js": "06da4de4863c5d87730b6a772110be029847364fa53e18f0d2ac0c95a78b59bc",
     "shaders/src/lang/transform.js": "c5b6d19427abc0314b53f198b317c0eaab22a27bc314a88d4c9c227817b4b965",
-    "shaders/src/lang/unparser.js": "5eed60b2477b0aa16a2de6d8946b2c2b13a79d1b9e9dba157118e3d34399dd48",
-    "shaders/src/lang/validator.js": "f6e4f00c19eb1dd7e8a5e2392da2c32fa7b1e09342509a2cc188a8b57050337c",
+    "shaders/src/lang/unparser.js": "5149a22ce262bec646ce64d42661d3b47f41543758f3cb36ffdebcfd094c8274",
+    "shaders/src/lang/validator.js": "00db788820ad7ac3335a47f2de21fd5d4cc678f9d54645343ccfd827923f26d0",
     "shaders/src/palettes.js": "77da494ea81bd771a63f96705e38df2d91917249331e4895c3cd0cd78813e243",
     "shaders/src/portable/capabilities.js": "5bbb4cb402093e0815eea80a1195e4160bf3228ab24bd47507bba5406e54994e",
     "shaders/src/portable/definition.js": "3558fa494bcd8af09240f2a7ce31e694ed008043f2abcc3145a1916d1f00a0f6",
@@ -86,7 +86,7 @@
     "shaders/src/portable/providers/program-camera.js": "ad1c7a32b4686ecfcb0ad529f839b2f4472ed8a5b5d20a928228d199f412bd3f",
     "shaders/src/portable/providers/worm-overlay.js": "3c0888e4a1d585d7beb8ed7b01b48fcec9998675a1d2203ca7f89081b5d500dc",
     "shaders/src/portable/tiling-spec.js": "8256e81c01b66bb532994a6f55624a3703e05a74c197cff2c3b173a6deccc4fa",
-    "shaders/src/renderer/canvas.js": "81ee092f142f046f366f5fdfd238264b2cddb504ad6b3daa58de8c3b9a0cf894",
+    "shaders/src/renderer/canvas.js": "5f24581b421e6299fdf084b5a4678367876510e38c6cd90a24c0bf2e87766454",
     "shaders/src/renderer/cubeCamera.js": "617f2fd2fa909c55d70c8bd985ffa878c264a2e7cf08359276684ac21b1d9e54",
     "shaders/src/renderer/software-rendering.js": "6a3ba998de5b5df41ce475217b85267cd7b723c049bf05151d5f5dc6ecc5c997",
     "shaders/src/renderer/view-context.js": "de06a7800f154ec5a1bf1bcd8eec54f2adbfa900512ea6614dfee3ea72bd83f0",
@@ -107,7 +107,7 @@
     "shaders/src/runtime/frame-export.js": "51c124a7e1d271390629867fd2dceed99ef006f3ff18e11a6c52a0a5107549b5",
     "shaders/src/runtime/obj-parser.js": "842f6f81916c1e145725dccb572ec1bd2116d591f99bf9f858a3ef88736c5f29",
     "shaders/src/runtime/palette-expansion.js": "e3cbdb5203f56453b97161b32e0d53636fa9d87f006ff64cefc8bd8566247904",
-    "shaders/src/runtime/pipeline.js": "b4943bdcb03bd24803acbf6da4f7304f4c031d1091f1bf92ff13ec77ce82fc00",
+    "shaders/src/runtime/pipeline.js": "29a337c850ad0f7f7c47043863c7c008af700304c3c9199c8af586cee5bf3ec6",
     "shaders/src/runtime/preflight.js": "74019fb4120913581e389d7499a54bc3da8845ca0b0aea342fb115075ac27d30",
     "shaders/src/runtime/registry.js": "769fae06ee8be9acaa5d4367b24b9d28bbcaed5960b7c07fd01e8484f84385a2",
     "shaders/src/runtime/resources.js": "1d7547d793c11fc6b8788c393e414098660dff28cc345afa6d3d4eef61d11090",

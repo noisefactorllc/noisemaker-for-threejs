@@ -8,7 +8,7 @@
 #   bash vendor/fetch.sh            # refresh from the pinned version
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-VERSION="${VERSION:-2.0.0-pre.22}"
+VERSION="${VERSION:-2.0.0-pre.23}"
 BASE="https://shaders.noisedeck.app/${VERSION}"
 OUT="$HERE/noisemaker"
 EFFECTS="$OUT/effects"

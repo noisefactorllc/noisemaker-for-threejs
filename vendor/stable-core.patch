@@ -45,7 +45,7 @@
  
  const validatorHooks = Object.create(null)
  
-@@ -2423,7 +2425,7 @@ export function validate(ast, options = {}) {
+@@ -2441,7 +2443,7 @@ export function validate(ast, options = {}) {
                      }
                      // scene() passes through the validator without an ops
                      // registration; the scene compiler interprets it later.
@@ -54,7 +54,7 @@
                          // scene() renders the scene it describes; it has no
                          // input. Mid-chain it compiled clean and silently threw
                          // the incoming surface away. This also catches a second
-@@ -3530,9 +3532,8 @@ export function validate(ast, options = {}) {
+@@ -3558,9 +3560,8 @@ export function validate(ast, options = {}) {
  
      // A camera() call statement: the program camera of a program with no
      // scene. It writes no surface, so it has no write().
@@ -675,7 +675,7 @@
  import {
 --- a/shaders/src/renderer/canvas.js
 +++ b/shaders/src/renderer/canvas.js
-@@ -37,7 +37,9 @@ import { DISCRETE_INT_LIMIT, coerceDiscreteInt } from '../lang/discrete-int.js'
+@@ -38,7 +38,9 @@ import { DISCRETE_INT_LIMIT, coerceDiscreteInt } from '../lang/discrete-int.js'
  import { stdEnums } from '../lang/std_enums.js'
  import { MidiState, AudioState, MidiInputManager, AudioInputManager, ExternalInputManager } from '../runtime/external-input.js'
  import { expandPalette } from '../runtime/palette-expansion.js'
@@ -686,7 +686,7 @@
  import { ProgramCamera, CAMERA_FIELDS, programCameraState, validateProgramCamera,
      commitProgramCamera, programCameraWrites, clearProgramCameraWrites } from '../scene/camera-contract.js'
  import { ViewContext } from './view-context.js'
-@@ -56,24 +58,10 @@ import {
+@@ -57,24 +59,10 @@ import {
  } from '../runtime/shaders-pragma.js'
  import '../portable/providers/index.js'
  
@@ -714,7 +714,7 @@
  }
  import { writeUniformAliases } from '../runtime/uniform-aliases.js'
  
-@@ -953,43 +941,6 @@ export class CanvasRenderer {
+@@ -954,43 +942,6 @@ export class CanvasRenderer {
          return this._isRunning
      }
  
@@ -758,7 +758,7 @@
      /** @returns {number} Loop duration in seconds */
      get loopDuration() {
          return this._loopDuration
-@@ -4117,7 +4068,7 @@ export class CanvasRenderer {
+@@ -4118,7 +4069,7 @@ export class CanvasRenderer {
       * @returns {Promise<import('../geometry/geometry.js').Geometry>}
       */
      async _geometryFromGLTF(source, baseUrl) {
@@ -767,7 +767,7 @@
          const { Geometry } = await import('../geometry/geometry.js')
  
          let parsed
-@@ -4147,57 +4098,6 @@ export class CanvasRenderer {
+@@ -4148,57 +4099,6 @@ export class CanvasRenderer {
          return this._mergeGeometries(geometries, Geometry)
      }
  

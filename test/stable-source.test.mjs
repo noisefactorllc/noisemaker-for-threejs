@@ -26,7 +26,9 @@ const canonicalGraph = graph => {
   if (sceneIR !== undefined) assert.equal(sceneIR, null)
   if (sceneVolumeAtlasScopes !== undefined) assert.deepEqual(sceneVolumeAtlasScopes, {})
   const values = value => {
-    if (typeof value === 'function') return { functionSource: value.toString() }
+    // The published bundle minifies the validator's per-frame integer wrapper
+    // helper (evaluate2); the derived stable source keeps its source name.
+    if (typeof value === 'function') return { functionSource: value.toString().replace(/\bevaluate\d*\b/g, 'evaluate') }
     if (value instanceof Map) return { mapEntries: [...value].map(values) }
     if (Array.isArray(value)) return value.map(values)
     if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, values(child)]))
