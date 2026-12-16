@@ -295,14 +295,6 @@ export class ThreeBackend extends Backend {
     return info
   }
 
-  /**
-   * Clear a render target to transparent black and leave the renderer's clear
-   * color as it was. NoisemakerTexture and NoisemakerPass draw through the
-   * caller's renderer, so a clear color left behind would change every later
-   * clear that renderer performs. three.js keeps the clear color (and its alpha)
-   * on the renderer, so both are saved and restored around the clear; restoring
-   * through setClearColor also keeps three's cached GL clear color in step.
-   */
   clearTargetTransparent(target) {
     const renderer = this.renderer
     const previousColor = renderer.getClearColor(new THREE.Color())

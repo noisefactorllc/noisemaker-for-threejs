@@ -18,10 +18,6 @@ globalThis.document = globalThis.document || {
 
 const { ThreeBackend } = await import('../src/backend/three-backend.js')
 
-// Models the three.js renderer clear-state surface. A real renderer keeps the
-// clear color and its alpha on the renderer itself, so every clear a shared
-// renderer performs later uses them; the backend must not leave its own
-// transparent black behind.
 function makeRenderer(clearColor = 0x336699, clearAlpha = 0.5) {
   const state = {
     clearColor: new THREE.Color(clearColor),
