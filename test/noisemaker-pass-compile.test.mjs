@@ -63,6 +63,8 @@ function createMockRenderer(shouldFailInit) {
     getContext: () => gl,
     getRenderTarget: () => null,
     setRenderTarget: () => {},
+    getClearColor: (target) => target,
+    getClearAlpha: () => 1,
     setClearColor: () => {},
     clear: () => {},
     render: () => {},
