@@ -1,6 +1,6 @@
 --- a/shaders/src/lang/parser.js
 +++ b/shaders/src/lang/parser.js
-@@ -626,9 +626,10 @@ export function parse(tokens, options = {}) {
+@@ -644,9 +644,10 @@ export function parse(tokens, options = {}) {
      // A program statement that is a single camera(…) call with no write():
      // the program camera of a program with no scene (the validator checks
      // the rest). A camera(…) chain with a write() stays an ordinary chain.
@@ -14,7 +14,7 @@
      }
  
      function parseRenderDirective() {
-@@ -1601,7 +1602,7 @@ export function parse(tokens, options = {}) {
+@@ -1613,7 +1614,7 @@ export function parse(tokens, options = {}) {
          const kwargs = {}
          let keyword = false
          let positional = false
@@ -23,7 +23,7 @@
          // The comments not yet given to an argument (keepComments).
          let pending = collectComments()
          if (peek().type !== 'RPAREN') {
-@@ -1932,7 +1933,7 @@ export function parse(tokens, options = {}) {
+@@ -1947,7 +1948,7 @@ export function parse(tokens, options = {}) {
                  return expr
              }
              case 'LBRACE': {
@@ -34,10 +34,41 @@
                  let pending = collectComments()
 --- a/shaders/src/lang/validator.js
 +++ b/shaders/src/lang/validator.js
-@@ -67,7 +67,9 @@ const SURFACE_PASSTHROUGH_CALLS = new Set(['read'])
+@@ -2,7 +2,28 @@ import diagnostics, { copySourceLocation, diagnosticLocation } from './diagnosti
+ import enums from './enums.js'
+ import { stdEnums } from './std_enums.js'
+ import { ops } from './ops.js'
+-import { descriptorEnumFields, enumAlternatives } from './descriptorEnums.js'
++import { lex } from './lexer.js'
++
++// The stable core leaves out lang/descriptorEnums.js, which the stability
++// registry marks experimental (scene.inputs), so the names this module uses
++// are copied here verbatim from noisemaker 0bd35aa1: lang/descriptorEnums.js
++// lines 91-96, 98-102 and 104-106.
++// Fields are named as they appear on the parser nodes.
++export const descriptorEnumFields = Object.freeze({
++    Oscillator: { oscType: 'oscKind' },
++    Midi: { mode: 'midiMode', zone: 'midiZone' },
++    Audio: { band: 'audioBand' }
++})
++
++export function isBareName(name) {
++    if (typeof name !== 'string' || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) return false
++    const [token] = lex(name)
++    return token.type === 'IDENT' && token.lexeme === name
++}
++
++export function enumAlternatives(table) {
++    return Object.keys(table || {}).filter(name => isBareName(name) && table[name] != null).join(', ')
++}
+ import { normalizeMemberPath, pathStartsWith, applyEnumPrefix, choiceValue, parameterChoices, enumArguments, bareMemberName } from './enumPaths.js'
+ import { resolveParamAliases } from './paramAliases.js'
+ import { checkEffectAlias } from './effectAliases.js'
+@@ -67,8 +88,9 @@ const SURFACE_PASSTHROUGH_CALLS = new Set(['read'])
+  * the validator without requiring an ops registration. The scene compiler
   * (a later pipeline stage) is responsible for interpreting them.
   */
- // The scene vocabulary is what the stability registry lists.
+-// The scene vocabulary is what the stability registry lists.
 -const SCENE_FUNCTIONS = new Set(Object.keys(SURFACE.sceneCalls))
 +// The stable core has no scene vocabulary: scene() and camera() are
 +// experimental, so a call of one is an ordinary, unknown call.
@@ -45,7 +76,7 @@
  
  const validatorHooks = Object.create(null)
  
-@@ -2441,7 +2443,7 @@ export function validate(ast, options = {}) {
+@@ -2455,7 +2477,7 @@ export function validate(ast, options = {}) {
                      }
                      // scene() passes through the validator without an ops
                      // registration; the scene compiler interprets it later.
@@ -54,7 +85,7 @@
                          // scene() renders the scene it describes; it has no
                          // input. Mid-chain it compiled clean and silently threw
                          // the incoming surface away. This also catches a second
-@@ -3558,9 +3560,8 @@ export function validate(ast, options = {}) {
+@@ -3567,9 +3589,8 @@ export function validate(ast, options = {}) {
  
      // A camera() call statement: the program camera of a program with no
      // scene. It writes no surface, so it has no write().
@@ -66,6 +97,54 @@
      }
  
      // Record the program's camera statement. Its let names resolve as an
+--- a/shaders/src/lang/enumPaths.js
++++ b/shaders/src/lang/enumPaths.js
+@@ -1,6 +1,23 @@
+ import { stdEnums } from './std_enums.js'
+ import enums from './enums.js'
+-import { descriptorEnumFields, isBareName } from './descriptorEnums.js'
++import { lex } from './lexer.js'
++
++// The stable core leaves out lang/descriptorEnums.js, which the stability
++// registry marks experimental (scene.inputs), so the names this module uses
++// are copied here verbatim from noisemaker 0bd35aa1: lang/descriptorEnums.js
++// lines 91-96 and 98-102.
++// Fields are named as they appear on the parser nodes.
++export const descriptorEnumFields = Object.freeze({
++    Oscillator: { oscType: 'oscKind' },
++    Midi: { mode: 'midiMode', zone: 'midiZone' },
++    Audio: { band: 'audioBand' }
++})
++
++export function isBareName(name) {
++    if (typeof name !== 'string' || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) return false
++    const [token] = lex(name)
++    return token.type === 'IDENT' && token.lexeme === name
++}
+ import { ops } from './ops.js'
+ import { getParamAliases } from './paramAliases.js'
+ 
+--- a/shaders/src/lang/unparser.js
++++ b/shaders/src/lang/unparser.js
+@@ -5,7 +5,17 @@
+  * It preserves the semantic structure while regenerating the text representation.
+  */
+ 
+-import { isBareName } from './descriptorEnums.js'
++import { lex } from './lexer.js'
++
++// The stable core leaves out lang/descriptorEnums.js, which the stability
++// registry marks experimental (scene.inputs), so the name this module uses is
++// copied here verbatim from noisemaker 0bd35aa1: lang/descriptorEnums.js
++// lines 98-102.
++export function isBareName(name) {
++    if (typeof name !== 'string' || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(name)) return false
++    const [token] = lex(name)
++    return token.type === 'IDENT' && token.lexeme === name
++}
+ import { bareMemberName, enumArguments, parameterChoices, choiceValue } from './enumPaths.js'
+ import { stdEnums } from './std_enums.js'
+ import { decodeJsonStringLiteralContent } from './stringLiterals.js'
 --- a/shaders/src/scene/camera-contract.js
 +++ b/shaders/src/scene/camera-contract.js
 @@ -1,5 +1,515 @@
@@ -714,7 +793,7 @@
  }
  import { writeUniformAliases } from '../runtime/uniform-aliases.js'
  
-@@ -954,43 +942,6 @@ export class CanvasRenderer {
+@@ -958,43 +946,6 @@ export class CanvasRenderer {
          return this._isRunning
      }
  
@@ -758,7 +837,7 @@
      /** @returns {number} Loop duration in seconds */
      get loopDuration() {
          return this._loopDuration
-@@ -4118,7 +4069,7 @@ export class CanvasRenderer {
+@@ -4366,7 +4317,7 @@ export class CanvasRenderer {
       * @returns {Promise<import('../geometry/geometry.js').Geometry>}
       */
      async _geometryFromGLTF(source, baseUrl) {
@@ -767,7 +846,7 @@
          const { Geometry } = await import('../geometry/geometry.js')
  
          let parsed
-@@ -4148,57 +4099,6 @@ export class CanvasRenderer {
+@@ -4396,57 +4347,6 @@ export class CanvasRenderer {
          return this._mergeGeometries(geometries, Geometry)
      }
  
