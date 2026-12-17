@@ -52,6 +52,7 @@ function makeMockRenderer() {
     UNIFORM_BLOCK_DATA_SIZE: 0x8a40,
     UNIFORM_BUFFER: 0x8a11,
     DYNAMIC_DRAW: 0x88e8,
+    DEPTH_BUFFER_BIT: 0x0100,
     createRenderbuffer() {
       const rb = { id: renderbuffers.length + 1 }
       renderbuffers.push(rb)
@@ -84,6 +85,8 @@ function makeMockRenderer() {
     bindBuffer() {},
     bufferData() {},
     uniformBlockBinding() {},
+    depthMask() {},
+    clear() {},
   }
 
   const renderer = {
@@ -417,6 +420,102 @@ test('compileProgram returns the stored record for rollback buffer cleanup', asy
     assert.deepEqual(deletedBuffers, glBuffers)
     backend.releaseProgram(returned)
     assert.deepEqual(deletedBuffers, glBuffers, 'repeated cleanup must not delete buffers twice')
+  } finally {
+    backend.destroy()
+  }
+})
+
+test('setExternalTexture releases replaced backend-owned externalGL handles without disposing caller textures', () => {
+  const { renderer, deletedTextures } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+  try {
+    backend.updateTextureFromSource('src_tex', { width: 4, height: 4 })
+    const sourceHandle = backend.textures.get('src_tex').externalGL
+    const callerTex1 = new THREE.Texture()
+    let caller1Disposed = false
+    callerTex1.addEventListener('dispose', () => { caller1Disposed = true })
+
+    backend.setExternalTexture('src_tex', callerTex1, 4, 4)
+    assert.ok(deletedTextures.includes(sourceHandle), 'setExternalTexture must delete externalGL from updateTextureFromSource')
+    assert.equal(backend.textures.get('src_tex').externalGL, undefined)
+
+    backend.uploadMeshData('m', new Float32Array(16), new Float32Array(16), new Float32Array(16), 2, 2, 4)
+    const meshHandle = backend.textures.get('global_m_positions').externalGL
+    const callerTex2 = new THREE.Texture()
+    backend.setExternalTexture('global_m_positions', callerTex2, 2, 2)
+    assert.ok(deletedTextures.includes(meshHandle), 'setExternalTexture must delete externalGL from uploadMeshData')
+    assert.equal(backend.textures.get('global_m_positions').externalGL, undefined)
+
+    // Replacing a caller-owned external texture must leave the previous caller texture undisposed.
+    const callerTex3 = new THREE.Texture()
+    backend.setExternalTexture('src_tex', callerTex3, 4, 4)
+    assert.equal(caller1Disposed, false, 'caller-owned THREE.Texture must remain undisposed on replacement')
+  } finally {
+    backend.destroy()
+  }
+})
+
+test('setUniform and packUniformsWithLayout decode 3-, 4-, 6-, and 8-digit hex colors accurately', () => {
+  const { renderer } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+  try {
+    const material = { uniforms: {} }
+    const sizes = { c3: 3, c6: 3, c4: 4, c8: 4, c8vec3: 3, cWhite: 4, cZero: 4 }
+    const types = {}
+    backend.setUniform(material, 'c3', '#f0a', sizes, types)
+    backend.setUniform(material, 'c6', '#ff0000', sizes, types)
+    backend.setUniform(material, 'c4', '#f008', sizes, types)
+    backend.setUniform(material, 'c8', '#ff000080', sizes, types)
+    backend.setUniform(material, 'c8vec3', '#ff000080', sizes, types)
+    backend.setUniform(material, 'cWhite', '#ffffffff', sizes, types)
+    backend.setUniform(material, 'cZero', '#00000000', sizes, types)
+
+    assert.deepEqual(material.uniforms.c3.value, [1, 0, 0xaa / 255])
+    assert.deepEqual(material.uniforms.c6.value, [1, 0, 0])
+    assert.deepEqual(material.uniforms.c4.value, [1, 0, 0, 0x88 / 255])
+    assert.deepEqual(material.uniforms.c8.value, [1, 0, 0, 128 / 255])
+    assert.deepEqual(material.uniforms.c8vec3.value, [1, 0, 0])
+    assert.deepEqual(material.uniforms.cWhite.value, [1, 1, 1, 1])
+    assert.deepEqual(material.uniforms.cZero.value, [0, 0, 0, 0])
+
+    // Verify std140 UBO packing also decodes 4- and 8-digit hex strings cleanly.
+    const packed = backend.packUniformsWithLayout(
+      { col8: '#ff000080', col4: '#f008' },
+      [
+        { name: 'col8', slot: 0, components: 'xyzw', type: 'vec4' },
+        { name: 'col4', slot: 1, components: 'xyzw', type: 'vec4' },
+      ],
+      32,
+    )
+    const f32 = new Float32Array(packed.buffer, packed.byteOffset, 8)
+    assert.deepEqual(Array.from(f32.subarray(0, 4)), [1, 0, 0, Math.fround(128 / 255)])
+    assert.deepEqual(Array.from(f32.subarray(4, 8)), [1, 0, 0, Math.fround(0x88 / 255)])
+  } finally {
+    backend.destroy()
+  }
+})
+
+test('executeTriangles maps pass.cullMode to Three.js material.side', () => {
+  const { renderer } = makeMockRenderer()
+  const observedSides = []
+  renderer.render = (scene) => {
+    observedSides.push(scene.children[0].material.side)
+  }
+  const backend = new ThreeBackend(renderer)
+  try {
+    const material = new THREE.ShaderMaterial()
+    const state = { globalUniforms: {} }
+    backend.executeTriangles({ count: 3, cullMode: 'none', outputs: {} }, state, material)
+    backend.executeTriangles({ count: 3, cullMode: 'front', outputs: {} }, state, material)
+    backend.executeTriangles({ count: 3, cullMode: 'back', outputs: {} }, state, material)
+    backend.executeTriangles({ count: 3, outputs: {} }, state, material)
+
+    assert.deepEqual(observedSides, [
+      THREE.DoubleSide,
+      THREE.BackSide,
+      THREE.FrontSide,
+      THREE.FrontSide,
+    ])
   } finally {
     backend.destroy()
   }

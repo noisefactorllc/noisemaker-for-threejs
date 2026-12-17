@@ -38,7 +38,17 @@ void main() { fragColor = texture(tex, v_texCoord); }
 
 function hexToRgb(hex) {
   let h = hex.slice(1)
-  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2]
+  if (h.length === 3 || h.length === 4) {
+    h = [...h].map((c) => c + c).join('')
+  }
+  if (h.length === 8) {
+    return [
+      parseInt(h.slice(0, 2), 16) / 255,
+      parseInt(h.slice(2, 4), 16) / 255,
+      parseInt(h.slice(4, 6), 16) / 255,
+      parseInt(h.slice(6, 8), 16) / 255,
+    ]
+  }
   const n = parseInt(h, 16)
   return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
 }
@@ -933,12 +943,13 @@ export class ThreeBackend extends Backend {
   setExternalTexture(id, texture, width, height) {
     const existing = this.textures.get(id)
     if (existing && !existing.external) this.destroyTexture(id) // replace an owned RT
+    else if (existing?.externalGL) this.gl.deleteTexture(existing.externalGL)
     const w = width ?? texture?.image?.width ?? this.width ?? 0
     const h = height ?? texture?.image?.height ?? this.height ?? 0
     const mediaTopDown = MEDIA_INPUT_ID.test(id)
     // Keep the top-down copy across rebinds (NoisemakerPass rebinds every frame; the copy
     // resizes itself); release it when the id stops being media's.
-    let topDownTarget = existing?.topDownTarget ?? null
+    let topDownTarget = existing?.external ? (existing.topDownTarget ?? null) : null
     if (topDownTarget && !mediaTopDown) {
       topDownTarget.dispose()
       topDownTarget = null
@@ -1190,7 +1201,11 @@ export class ThreeBackend extends Backend {
     material.depthTest = true
     material.depthWrite = true
     material.depthFunc = THREE.LessDepth // gl.LESS
-    material.side = THREE.FrontSide // cull BACK (three frontFace is CCW)
+    material.side = pass.cullMode === 'none'
+      ? THREE.DoubleSide
+      : pass.cullMode === 'front'
+        ? THREE.BackSide
+        : THREE.FrontSide // cull BACK (three frontFace is CCW)
     const mesh = (this._triMesh ||= new THREE.Mesh(geo, material))
     mesh.geometry = geo
     mesh.material = material
