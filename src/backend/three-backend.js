@@ -109,9 +109,11 @@ void main() {
 `
 
 function normalizePackedUniformLayout(layout) {
-  if (Array.isArray(layout)) return layout
+  if (Array.isArray(layout)) return layout.filter((item) => item && typeof item === 'object')
+  if (!layout || typeof layout !== 'object') return []
   const out = []
-  for (const [name, spec] of Object.entries(layout || {})) {
+  for (const [name, spec] of Object.entries(layout)) {
+    if (!spec || typeof spec !== 'object') continue
     out.push({ name, slot: spec.slot, components: spec.components, type: spec.type })
   }
   return out
@@ -150,8 +152,21 @@ function writePackedScalar(view, offset, value, type) {
 }
 
 function getPackedUniformLayoutSize(layout) {
+  if (layout && !Array.isArray(layout) && layout.type === 'byte' && Array.isArray(layout.layout)) {
+    let totalSize = layout.layout.structSize || layout.structSize || 0
+    if (!totalSize) {
+      for (const entry of layout.layout) {
+        if (!entry || typeof entry !== 'object') continue
+        if (!Number.isFinite(entry.offset) || !Number.isFinite(entry.size)) continue
+        totalSize = Math.max(totalSize, entry.offset + entry.size)
+      }
+    }
+    return Math.max(Math.ceil(totalSize / 16) * 16, 16)
+  }
   let maxSlot = 0
-  for (const e of normalizePackedUniformLayout(layout)) maxSlot = Math.max(maxSlot, e.slot)
+  for (const e of normalizePackedUniformLayout(layout)) {
+    if (Number.isFinite(e.slot) && e.slot >= 0) maxSlot = Math.max(maxSlot, e.slot)
+  }
   return (maxSlot + 1) * 16
 }
 
@@ -525,7 +540,7 @@ export class ThreeBackend extends Backend {
       const name = gl.getActiveUniformBlockName(glProgram, i)
       if (!name) continue
       const declaredSize = gl.getActiveUniformBlockParameter(glProgram, i, gl.UNIFORM_BLOCK_DATA_SIZE)
-      const size = Math.max(declaredSize, layoutSize)
+      const size = Math.max(declaredSize || 0, layoutSize)
       const bindingPoint = blocks.length // per-program; rebound before each draw
       const buffer = gl.createBuffer()
       gl.bindBuffer(gl.UNIFORM_BUFFER, buffer)
@@ -569,11 +584,16 @@ export class ThreeBackend extends Backend {
     return samplers
   }
 
-  // Pack `merged` into std140 slots and upload + bind each block (every draw).
+  // Pack `merged` into std140 slots (or byte offsets) and upload + bind each block (every draw).
   packUniformsWithLayout(uniforms, layout, minSize = 0) {
+    if (layout && !Array.isArray(layout) && layout.type === 'byte' && Array.isArray(layout.layout)) {
+      return this.packUniformsWithByteLayout(uniforms, layout.layout, minSize, layout.structSize || 0)
+    }
     const layoutArray = normalizePackedUniformLayout(layout)
     let maxSlot = 0
-    for (const e of layoutArray) maxSlot = Math.max(maxSlot, e.slot)
+    for (const e of layoutArray) {
+      if (Number.isFinite(e.slot) && e.slot >= 0) maxSlot = Math.max(maxSlot, e.slot)
+    }
     const bufferSize = Math.max(minSize, (maxSlot + 1) * 16)
     if (bufferSize > this._packedUniformBuffer.byteLength) {
       this._packedUniformBuffer = new ArrayBuffer(bufferSize)
@@ -583,17 +603,19 @@ export class ThreeBackend extends Backend {
     const view = this._packedUniformView
     this._packedUniformBytes.fill(0, 0, bufferSize)
     for (const entry of layoutArray) {
+      if (!Number.isFinite(entry.slot) || entry.slot < 0 || typeof entry.components !== 'string') continue
       let value = resolveUniformAlias(entry.name, uniforms)
       if (value === undefined || value === null) continue
       value = toUniformValue(value) // hex color -> [r,g,b], bool -> 0/1
       const slotOffset = entry.slot * 16
       const comps = entry.components
+      const isArrayLike = Array.isArray(value) || (ArrayBuffer.isView(value) && !(value instanceof DataView))
       if (comps.length === 1) {
         const offset = slotOffset + UBO_COMPONENT_OFFSET[comps]
         if (typeof value === 'number') writePackedScalar(view, offset, value, entry.type, entry.name)
       } else {
         const base = slotOffset + UBO_COMPONENT_OFFSET[comps[0]]
-        if (Array.isArray(value)) {
+        if (isArrayLike) {
           for (let i = 0; i < Math.min(value.length, comps.length); i++) {
             writePackedScalar(view, base + i * 4, value[i], entry.type, entry.name)
           }
@@ -603,6 +625,104 @@ export class ThreeBackend extends Backend {
       }
     }
     return this._packedUniformBytes.subarray(0, bufferSize)
+  }
+
+  // Byte-offset std140 UBO packing — mirrors reference WebGL2Backend.packUniformsWithByteLayout.
+  packUniformsWithByteLayout(uniforms, layout, minSize = 0, structSize = 0) {
+    if (!Array.isArray(layout)) {
+      const bufferSize = Math.max(minSize, 16)
+      if (bufferSize > this._packedUniformBuffer.byteLength) {
+        this._packedUniformBuffer = new ArrayBuffer(bufferSize)
+        this._packedUniformView = new DataView(this._packedUniformBuffer)
+        this._packedUniformBytes = new Uint8Array(this._packedUniformBuffer)
+      }
+      this._packedUniformBytes.fill(0, 0, bufferSize)
+      return this._packedUniformBytes.subarray(0, bufferSize)
+    }
+
+    let totalSize = layout.structSize || structSize || 0
+    if (!totalSize) {
+      for (const entry of layout) {
+        if (!entry || typeof entry !== 'object') continue
+        if (!Number.isFinite(entry.offset) || !Number.isFinite(entry.size)) continue
+        totalSize = Math.max(totalSize, entry.offset + entry.size)
+      }
+    }
+
+    const bufferSize = Math.max(minSize, Math.ceil(totalSize / 16) * 16, 16)
+    if (bufferSize > this._packedUniformBuffer.byteLength) {
+      this._packedUniformBuffer = new ArrayBuffer(bufferSize)
+      this._packedUniformView = new DataView(this._packedUniformBuffer)
+      this._packedUniformBytes = new Uint8Array(this._packedUniformBuffer)
+    }
+
+    const bytes = this._packedUniformBytes
+    const view = this._packedUniformView
+    bytes.fill(0, 0, bufferSize)
+
+    for (const entry of layout) {
+      if (!entry || typeof entry !== 'object') continue
+      let value = resolveUniformAlias(entry.name, uniforms)
+      if (value === undefined || value === null) continue
+      if (typeof value === 'string' && value[0] === '#') value = hexToRgb(value)
+
+      const { offset, type } = entry
+      if (!Number.isFinite(offset) || offset < 0) continue
+      const isMat3 = type === 'mat3' || type === 'mat3x3' || type === 'mat3x3f' || type === 'mat3x3<f32>'
+      const components = Number.isInteger(entry.components) && entry.components > 0
+        ? entry.components
+        : (type === 'vec2' || type === 'vec2f' || type === 'vec2i' || type === 'vec2u' || type === 'ivec2' || type === 'uvec2'
+            ? 2
+            : type === 'vec3' || type === 'vec3f' || type === 'vec3i' || type === 'vec3u' || type === 'ivec3' || type === 'uvec3'
+              ? 3
+              : type === 'vec4' || type === 'vec4f' || type === 'vec4i' || type === 'vec4u' || type === 'ivec4' || type === 'uvec4' || type === 'mat2' || type === 'mat2x2' || type === 'mat2x2f'
+                ? 4
+                : isMat3
+                  ? 12
+                  : type === 'mat4' || type === 'mat4x4' || type === 'mat4x4f' || type === 'mat4x4<f32>'
+                    ? 16
+                    : Math.max(1, Math.floor((entry.size || 4) / 4)))
+      const isInt = type === 'int' || type === 'i32' || type === 'ivec2' || type === 'ivec3' || type === 'ivec4' || type === 'vec2i' || type === 'vec3i' || type === 'vec4i'
+      const isUint = type === 'uint' || type === 'u32' || type === 'uvec2' || type === 'uvec3' || type === 'uvec4' || type === 'vec2u' || type === 'vec3u' || type === 'vec4u'
+      const isArrayLike = Array.isArray(value) || (ArrayBuffer.isView(value) && !(value instanceof DataView))
+
+      if (components === 1) {
+        if (typeof value === 'boolean') {
+          if (isInt) view.setInt32(offset, value ? 1 : 0, true)
+          else if (isUint) view.setUint32(offset, value ? 1 : 0, true)
+          else view.setFloat32(offset, value ? 1.0 : 0.0, true)
+        } else if (typeof value === 'number') {
+          if (isInt) view.setInt32(offset, Math.round(value), true)
+          else if (isUint) view.setUint32(offset, Math.round(value), true)
+          else view.setFloat32(offset, value, true)
+        }
+      } else if (isMat3 && isArrayLike && value.length <= 9) {
+        for (let col = 0; col < 3; col++) {
+          for (let row = 0; row < 3; row++) {
+            const idx = col * 3 + row
+            if (idx >= value.length) break
+            view.setFloat32(offset + col * 16 + row * 4, value[idx], true)
+          }
+        }
+      } else if (isArrayLike) {
+        for (let i = 0; i < Math.min(value.length, components); i++) {
+          const compOffset = offset + i * 4
+          if (isInt) view.setInt32(compOffset, Math.round(value[i]), true)
+          else if (isUint) view.setUint32(compOffset, Math.round(value[i]), true)
+          else view.setFloat32(compOffset, value[i], true)
+        }
+      } else if (typeof value === 'boolean') {
+        if (isInt) view.setInt32(offset, value ? 1 : 0, true)
+        else if (isUint) view.setUint32(offset, value ? 1 : 0, true)
+        else view.setFloat32(offset, value ? 1.0 : 0.0, true)
+      } else if (typeof value === 'number') {
+        if (isInt) view.setInt32(offset, Math.round(value), true)
+        else if (isUint) view.setUint32(offset, Math.round(value), true)
+        else view.setFloat32(offset, value, true)
+      }
+    }
+
+    return bytes.subarray(0, bufferSize)
   }
 
   updateUniformBlocks(prog, merged) {
@@ -689,7 +809,7 @@ export class ThreeBackend extends Backend {
     }
     if (pass.inputs) {
       for (const [samplerName, texId] of Object.entries(pass.inputs)) {
-        this.setUniform(material, samplerName, this.resolveInputTexture(texId, state))
+        this.setUniform(material, samplerName, this.resolveInputTexture(texId, state) ?? this.defaultTexture ?? null)
       }
     }
     // A declared sampler that the pass lists no input for gets the default
@@ -740,6 +860,42 @@ export class ThreeBackend extends Backend {
     }
   }
 
+  // Apply an authored pass viewport (pipeline-resolved numbers take precedence) through
+  // three's WebGLState cache when available so subsequent setRenderTarget calls restore
+  // the full target viewport without pixelRatio distortion.
+  _applyPassViewport(pass) {
+    const vp = pass.viewportResolved || pass.viewport
+    if (!vp) return
+    if (this.renderer.state?.viewport) {
+      ;(this._passViewport ||= new THREE.Vector4()).set(vp.x, vp.y, vp.w, vp.h)
+      this.renderer.state.viewport(this._passViewport)
+    } else if (typeof this.gl?.viewport === 'function') {
+      this.gl.viewport(vp.x, vp.y, vp.w, vp.h)
+    } else if (typeof this.renderer.setViewport === 'function') {
+      this.renderer.setViewport(vp.x, vp.y, vp.w, vp.h)
+    }
+  }
+
+  // Clear bound color attachments to transparent black (0, 0, 0, 0), restoring the
+  // caller's renderer clear color/alpha when getters are available.
+  _clearPassColor() {
+    const hasClearGetters =
+      typeof this.renderer.getClearColor === 'function' &&
+      typeof this.renderer.getClearAlpha === 'function'
+    let prevColor = null
+    let prevAlpha = 1
+    if (hasClearGetters) {
+      prevColor = (this._savedClearColor ||= new THREE.Color())
+      this.renderer.getClearColor(prevColor)
+      prevAlpha = this.renderer.getClearAlpha()
+    }
+    this.renderer.setClearColor(0x000000, 0)
+    this.renderer.clear(true, false, false)
+    if (hasClearGetters) {
+      this.renderer.setClearColor(prevColor, prevAlpha)
+    }
+  }
+
   executePass(pass, state) {
     if (pass.storageTextures || (pass.outputs && pass.outputs.outputBuffer)) {
       pass = WebGL2Backend.prototype.convertComputeToRender.call(this, pass)
@@ -759,6 +915,8 @@ export class ThreeBackend extends Backend {
 
     this.mesh.material = material
     this.renderer.setRenderTarget(this.resolveOutputTarget(pass, state))
+    this._applyPassViewport(pass)
+    if (pass.clear) this._clearPassColor()
     this.renderer.render(this.scene, this.camera)
     this.renderer.setRenderTarget(null)
   }
@@ -810,6 +968,8 @@ export class ThreeBackend extends Backend {
       const glTex = this.renderer.properties.get(outInfos[i].texture).__webglTexture
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, glTex, 0)
     }
+    this._applyPassViewport(pass)
+    if (pass.clear) this._clearPassColor()
     this.renderer.render(this.scene, this.camera) // writes to our re-attached textures
     this.renderer.setRenderTarget(null)
   }
@@ -837,6 +997,8 @@ export class ThreeBackend extends Backend {
     scene.clear()
     scene.add(drawObj)
     this.renderer.setRenderTarget(this.resolveOutputTarget(pass, state))
+    this._applyPassViewport(pass)
+    if (pass.clear) this._clearPassColor()
     this.renderer.render(scene, this.camera)
     this.renderer.setRenderTarget(null)
   }
@@ -1215,6 +1377,8 @@ export class ThreeBackend extends Backend {
     scene.add(mesh)
     this.renderer.setRenderTarget(target)
     if (target) this.ensureMeshDepth(target)
+    this._applyPassViewport(pass)
+    if (pass.clear) this._clearPassColor()
     gl.depthMask(true)
     gl.clear(gl.DEPTH_BUFFER_BIT)
     this.renderer.render(scene, this.camera)
