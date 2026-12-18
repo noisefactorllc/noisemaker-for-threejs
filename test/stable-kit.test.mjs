@@ -60,6 +60,18 @@ test('the shipped bundle retains stable element ids and excludes experimental su
   assert.ok(!('isScene' in core.CanvasRenderer.prototype))
 })
 
+test('the shipped billboard deposit rounds colors to a fixed mantissa in both shader languages', async () => {
+  const { default: shipped } = await import('../export-kit/engine/effects/render/pointsBillboardRender.js')
+  const deposit = shipped.shaders.deposit
+  assert.match(deposit.fragment, /vec4 roundMantissa\(vec4 color\)/)
+  assert.match(deposit.fragment, /fragColor = roundMantissa\(color\)/)
+  assert.match(deposit.wgsl, /fn roundMantissa\(color: vec4f\) -> vec4f/)
+  assert.match(deposit.wgsl, /return roundMantissa\(color\)/)
+  for (const shader of [deposit.fragment, deposit.wgsl]) {
+    assert.equal((shader.match(/\+ 0x400u\) & 0xFFFFF800u/g) || []).length, 4)
+  }
+})
+
 test('generated effect modules retain every published shader byte and descriptor value', async () => {
   const manifest = JSON.parse(readFileSync(new URL('../export-kit/engine/effects/manifest.json', import.meta.url)))
   for (const id of Object.keys(manifest)) {
