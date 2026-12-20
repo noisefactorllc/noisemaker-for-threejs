@@ -30,9 +30,14 @@ void main() { fragColor = texture(tex, v_texCoord); }
 
 function hexToRgb(hex) {
   let h = hex.slice(1)
-  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2]
-  const n = parseInt(h, 16)
-  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
+  // 3-digit (#RGB) and 4-digit (#RGBA) shorthand expand by char duplication
+  // (#abc -> aabbcc), per reference/01-dsl-frontend.md §5.
+  if (h.length === 3 || h.length === 4) h = h.split('').map((c) => c + c).join('')
+  const chan = (i) => parseInt(h.slice(i, i + 2), 16) / 255
+  // 4-digit and 8-digit forms carry an explicit alpha channel; 3- and 6-digit
+  // keep the [r,g,b] shape (alpha defaults to 1.0 in the reference).
+  if (h.length === 8) return [chan(0), chan(2), chan(4), chan(6)]
+  return [chan(0), chan(2), chan(4)]
 }
 
 function toUniformValue(v) {
@@ -653,7 +658,11 @@ export class ThreeBackend extends Backend {
     }
     if (pass.inputs) {
       for (const [samplerName, texId] of Object.entries(pass.inputs)) {
-        this.setUniform(material, samplerName, this.resolveInputTexture(texId, state))
+        // A declared input that does not resolve binds the default texture
+        // (1x1 transparent black), as reference/05-webgl2-backend.md §6 requires:
+        // "If still missing -> use defaultTexture (1x1 transparent black). No warning".
+        const tex = this.resolveInputTexture(texId, state)
+        this.setUniform(material, samplerName, tex || this.defaultTexture)
       }
     }
     // A declared sampler that the pass lists no input for gets the default
