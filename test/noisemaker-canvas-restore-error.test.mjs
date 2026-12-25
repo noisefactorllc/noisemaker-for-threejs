@@ -64,6 +64,8 @@ function makeFakeRenderer(canvas) {
     getContext: () => canvas.getContext('webgl2'),
     getRenderTarget: () => null,
     setRenderTarget: () => {},
+    getClearColor: (target) => target,
+    getClearAlpha: () => 1,
     setClearColor: () => {},
     clear: () => {},
     render: () => {},

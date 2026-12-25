@@ -89,6 +89,7 @@ function makeMockRenderer() {
     clear() {},
   }
 
+  const clearColor = new THREE.Color(0x000000)
   const renderer = {
     getContext() { return gl },
     properties: {
@@ -104,7 +105,9 @@ function makeMockRenderer() {
     resetState() {},
     getRenderTarget() { return null },
     setRenderTarget() {},
-    setClearColor() {},
+    getClearColor(target) { return target.copy(clearColor) },
+    getClearAlpha() { return 1 },
+    setClearColor(color) { clearColor.set(color) },
     clear() {},
     render() {},
   }

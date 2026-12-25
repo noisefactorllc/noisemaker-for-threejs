@@ -355,12 +355,28 @@ export class ThreeBackend extends Backend {
     // Initialize to transparent black, like the reference webgl2 createTexture/createFBO.
     // three.js leaves new RTs uninitialized; state sims (e.g. cellularAutomata) would
     // diverge from garbage initial contents.
-    const prev = this.renderer.getRenderTarget()
-    this.renderer.setRenderTarget(rt)
-    this.renderer.setClearColor(0x000000, 0)
-    this.renderer.clear(true, false, false)
-    this.renderer.setRenderTarget(prev)
+    this.clearTargetTransparent(rt)
     return info
+  }
+
+  /**
+   * Clear a render target to transparent black and leave the renderer's clear
+   * color as it was. NoisemakerTexture and NoisemakerPass draw through the
+   * caller's renderer, so a clear color left behind would change every later
+   * clear that renderer performs. three.js keeps the clear color (and its alpha)
+   * on the renderer, so both are saved and restored around the clear; restoring
+   * through setClearColor also keeps three's cached GL clear color in step.
+   */
+  clearTargetTransparent(target) {
+    const renderer = this.renderer
+    const previousColor = renderer.getClearColor(new THREE.Color())
+    const previousAlpha = renderer.getClearAlpha()
+    const previousTarget = renderer.getRenderTarget()
+    renderer.setRenderTarget(target)
+    renderer.setClearColor(0x000000, 0)
+    renderer.clear(true, false, false)
+    renderer.setClearColor(previousColor, previousAlpha)
+    renderer.setRenderTarget(previousTarget)
   }
 
   createTexture3D(id, _spec) {
@@ -393,11 +409,7 @@ export class ThreeBackend extends Backend {
   clearTexture(id) {
     const info = this.textures.get(id)
     if (!info) return
-    const prevTarget = this.renderer.getRenderTarget()
-    this.renderer.setRenderTarget(info.target)
-    this.renderer.setClearColor(0x000000, 0)
-    this.renderer.clear(true, false, false)
-    this.renderer.setRenderTarget(prevTarget)
+    this.clearTargetTransparent(info.target)
   }
 
   // --- shader compilation ---

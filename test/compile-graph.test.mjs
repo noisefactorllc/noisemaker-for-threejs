@@ -101,6 +101,8 @@ test('Pipeline recreates textures on ThreeBackend when format changes', { skip }
     }),
     getRenderTarget: () => null,
     setRenderTarget: () => {},
+    getClearColor: (target) => target,
+    getClearAlpha: () => 1,
     setClearColor: () => {},
     clear: () => {},
   }
