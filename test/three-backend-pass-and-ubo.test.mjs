@@ -149,6 +149,70 @@ function seedTarget(backend, id, width = 64, height = 64) {
   return info
 }
 
+test('init and frame draws preserve the host autoClear setting', async () => {
+  const { renderer } = makeTrackingRenderer()
+  const backend = new ThreeBackend(renderer)
+  const draws = []
+  renderer.render = () => draws.push(renderer.autoClear)
+  await backend.init()
+  assert.equal(renderer.autoClear, true)
+  await backend.compileProgram('p0', { fragment: 'void main() {}' })
+  seedTarget(backend, 'outTex')
+  seedTarget(backend, 'media').mediaTopDown = true
+  const state = { globalUniforms: {}, surfaces: {}, writeSurfaces: {} }
+  for (const autoClear of [true, false]) {
+    renderer.autoClear = autoClear
+    draws.length = 0
+    backend.beginFrame(state)
+    backend.executePass({ program: 'p0', outputs: { color: 'outTex' } }, state)
+    backend.endFrame()
+    assert.equal(renderer.autoClear, autoClear)
+    backend.present('outTex')
+    assert.equal(renderer.autoClear, autoClear)
+    assert.deepEqual(draws, [false, false, false])
+  }
+})
+
+test('init respects a host that already disabled autoClear', async () => {
+  const { renderer } = makeTrackingRenderer()
+  renderer.autoClear = false
+  await new ThreeBackend(renderer).init()
+  assert.equal(renderer.autoClear, false)
+})
+
+test('a failed init leaves the host autoClear setting untouched', async () => {
+  const { renderer } = makeTrackingRenderer()
+  const backend = new ThreeBackend(renderer)
+  const failure = new Error('material setup failed')
+  Object.defineProperty(backend, 'presentMaterial', { set() { throw failure } })
+  await assert.rejects(backend.init(), failure)
+  assert.equal(renderer.autoClear, true)
+})
+
+test('a failed draw restores autoClear even when the frame never ends', async () => {
+  const { renderer } = makeTrackingRenderer()
+  const backend = new ThreeBackend(renderer)
+  await backend.init()
+  await backend.compileProgram('p0', { fragment: 'void main() {}' })
+  const out = seedTarget(backend, 'outTex')
+  const state = { globalUniforms: {}, surfaces: {}, writeSurfaces: {} }
+  const failure = new Error('draw failed')
+  renderer.render = () => {
+    assert.equal(renderer.autoClear, false)
+    throw failure
+  }
+  for (const autoClear of [true, false]) {
+    renderer.autoClear = autoClear
+    backend.beginFrame(state)
+    assert.throws(() => backend.executePass({ program: 'p0', outputs: { color: 'outTex' } }, state), failure)
+    assert.equal(renderer.autoClear, autoClear)
+    assert.throws(() => backend.present('outTex'), failure)
+    assert.equal(renderer.autoClear, autoClear)
+    assert.throws(() => backend._copyMediaTopDown(out), failure)
+    assert.equal(renderer.autoClear, autoClear)
+  }
+})
+
 test('executePass honors viewportResolved/viewport, clears color when pass.clear is truthy, and binds defaultTexture for null inputs', async () => {
   const { renderer, calls, getClearColorHex, getClearAlpha } = makeTrackingRenderer({
     withStateViewport: true,

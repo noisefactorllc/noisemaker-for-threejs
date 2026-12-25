@@ -211,7 +211,6 @@ export class ThreeBackend extends Backend {
       maxTextureSize,
       maxColorBytesPerSample: this.probeColorBytesPerSample(maxDrawBuffers),
     }
-    this.renderer.autoClear = false
     this.presentMaterial = new THREE.RawShaderMaterial({
       glslVersion: THREE.GLSL3,
       vertexShader: DEFAULT_VERTEX_SHADER,
@@ -761,9 +760,20 @@ export class ThreeBackend extends Backend {
     this.updateUniformBlocks(prog, merged)
   }
 
+  // Scope autoClear to the draw. A failed pass may never reach endFrame.
+  _renderScene(scene) {
+    const renderer = this.renderer
+    const autoClear = renderer.autoClear
+    try {
+      renderer.autoClear = false
+      renderer.render(scene, this.camera)
+    } finally {
+      renderer.autoClear = autoClear
+    }
+  }
+
   // --- frame ---
   beginFrame(_state) {
-    this.renderer.autoClear = false
     for (const info of this.textures.values()) {
       if (info.mediaTopDown) this._copyMediaTopDown(info)
     }
@@ -791,7 +801,7 @@ export class ThreeBackend extends Backend {
     this.mediaTopDownMaterial.uniforms.tex.value = info.texture
     this.mesh.material = this.mediaTopDownMaterial
     this.renderer.setRenderTarget(info.topDownTarget)
-    this.renderer.render(this.scene, this.camera)
+    this._renderScene(this.scene)
     this.renderer.setRenderTarget(null)
   }
 
@@ -929,7 +939,7 @@ export class ThreeBackend extends Backend {
     this.renderer.setRenderTarget(this.resolveOutputTarget(pass, state))
     this._applyPassViewport(pass)
     if (pass.clear) this._clearPassColor()
-    this.renderer.render(this.scene, this.camera)
+    this._renderScene(this.scene)
     this.renderer.setRenderTarget(null)
   }
 
@@ -982,7 +992,7 @@ export class ThreeBackend extends Backend {
     }
     this._applyPassViewport(pass)
     if (pass.clear) this._clearPassColor()
-    this.renderer.render(this.scene, this.camera) // writes to our re-attached textures
+    this._renderScene(this.scene) // writes to our re-attached textures
     this.renderer.setRenderTarget(null)
   }
 
@@ -1011,7 +1021,7 @@ export class ThreeBackend extends Backend {
     this.renderer.setRenderTarget(this.resolveOutputTarget(pass, state))
     this._applyPassViewport(pass)
     if (pass.clear) this._clearPassColor()
-    this.renderer.render(scene, this.camera)
+    this._renderScene(scene)
     this.renderer.setRenderTarget(null)
   }
 
@@ -1045,7 +1055,7 @@ export class ThreeBackend extends Backend {
     this.presentMaterial.uniforms.tex.value = info.texture
     this.mesh.material = this.presentMaterial
     this.renderer.setRenderTarget(null)
-    this.renderer.render(this.scene, this.camera)
+    this._renderScene(this.scene)
   }
 
   /** The texture last presented by the pipeline (current render-surface read buffer). */
@@ -1059,7 +1069,7 @@ export class ThreeBackend extends Backend {
     this.presentMaterial.uniforms.tex.value = srcTexture
     this.mesh.material = this.presentMaterial
     this.renderer.setRenderTarget(dstTarget)
-    this.renderer.render(this.scene, this.camera)
+    this._renderScene(this.scene)
     this.renderer.setRenderTarget(null)
   }
 
@@ -1090,7 +1100,7 @@ export class ThreeBackend extends Backend {
     this.presentMaterial.uniforms.tex.value = src.texture
     this.mesh.material = this.presentMaterial
     this.renderer.setRenderTarget(dst.target)
-    this.renderer.render(this.scene, this.camera)
+    this._renderScene(this.scene)
     this.renderer.setRenderTarget(null)
   }
 
@@ -1393,7 +1403,7 @@ export class ThreeBackend extends Backend {
     if (pass.clear) this._clearPassColor()
     gl.depthMask(true)
     gl.clear(gl.DEPTH_BUFFER_BIT)
-    this.renderer.render(scene, this.camera)
+    this._renderScene(scene)
     if (target) {
       const fbo = this.renderer.properties.get(target).__webglFramebuffer
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
