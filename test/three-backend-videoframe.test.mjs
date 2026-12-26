@@ -246,3 +246,224 @@ for (const kind of ['mesh', 'media', 'overlay']) {
     })
   }
 }
+
+function mediaFixture(t) {
+  class Canvas { width = 1; height = 2 }
+  class Photo extends Canvas {}
+  const types = { HTMLCanvasElement: Canvas, HTMLImageElement: Photo, HTMLVideoElement: class {},
+    ImageBitmap: class {}, VideoFrame: MockVideoFrame }
+  for (const [name, type] of Object.entries(types)) {
+    const old = Object.getOwnPropertyDescriptor(globalThis, name)
+    Object.defineProperty(globalThis, name, { configurable: true, value: type })
+    t.after(() => old ? Object.defineProperty(globalThis, name, old) : Reflect.deleteProperty(globalThis, name))
+  }
+  const { renderer, gl, deletedTextures, calls } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+  backend.gamutOf = () => 'p3'
+  const state = new Map()
+  const uploads = []
+  const deleted = []
+  const shaders = []
+  const flags = ['BLEND', 'SCISSOR_TEST', 'DEPTH_TEST', 'STENCIL_TEST', 'RASTERIZER_DISCARD', 'CULL_FACE']
+  const bindings = ['CURRENT_PROGRAM', 'DRAW_FRAMEBUFFER_BINDING', 'READ_FRAMEBUFFER_BINDING',
+    'ARRAY_BUFFER_BINDING', 'VERTEX_ARRAY_BINDING', 'PIXEL_UNPACK_BUFFER_BINDING', 'SAMPLER_BINDING']
+  for (const k of [...flags, ...bindings, 'ACTIVE_TEXTURE', 'TEXTURE0', 'VIEWPORT', 'COLOR_WRITEMASK',
+    'ARRAY_BUFFER', 'PIXEL_UNPACK_BUFFER', 'FRAMEBUFFER', 'DRAW_FRAMEBUFFER', 'READ_FRAMEBUFFER',
+    'UNPACK_ROW_LENGTH', 'UNPACK_SKIP_PIXELS', 'UNPACK_SKIP_ROWS', 'RGBA8', 'HALF_FLOAT']) gl[k] = k
+  for (const key of bindings) state.set(key, { key })
+  for (const key of flags) state.set(key, true)
+  state.set(gl.ACTIVE_TEXTURE, 'host')
+  state.set(gl.VIEWPORT, [3, 4, 7, 9])
+  state.set(gl.COLOR_WRITEMASK, [false, true, false, true])
+  state.set('host', { texture: 1 })
+  state.set(gl.TEXTURE0, { texture: 0 })
+  for (const key of [gl.UNPACK_ALIGNMENT, gl.UNPACK_ROW_LENGTH, gl.UNPACK_SKIP_PIXELS, gl.UNPACK_SKIP_ROWS]) state.set(key, 1)
+  state.set(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true)
+  state.set(gl.UNPACK_FLIP_Y_WEBGL, true)
+  state.set(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE)
+  const active = () => state.get(gl.ACTIVE_TEXTURE)
+  const snapshot = () => [gl.unpackColorSpace, new Map(state)]
+  Object.assign(gl, {
+    unpackColorSpace: 'srgb',
+    getExtension: () => ({}),
+    getParameter: key => state.get(key === gl.TEXTURE_BINDING_2D ? active() : key),
+    pixelStorei: (k, v) => state.set(k, v),
+    activeTexture: v => state.set(gl.ACTIVE_TEXTURE, v),
+    bindTexture: (_, v) => state.set(active(), v),
+    bindSampler: (_, v) => state.set(gl.SAMPLER_BINDING, v),
+    bindBuffer: (k, v) => state.set(k + '_BINDING', v),
+    bindVertexArray: v => state.set(gl.VERTEX_ARRAY_BINDING, v),
+    useProgram: v => state.set(gl.CURRENT_PROGRAM, v),
+    viewport: (...v) => state.set(gl.VIEWPORT, v),
+    colorMask: (...v) => state.set(gl.COLOR_WRITEMASK, v),
+    bindFramebuffer(k, v) {
+      if (k !== gl.READ_FRAMEBUFFER) state.set(gl.DRAW_FRAMEBUFFER_BINDING, v)
+      if (k !== gl.DRAW_FRAMEBUFFER) state.set(gl.READ_FRAMEBUFFER_BINDING, v)
+    },
+    isEnabled: k => state.get(k),
+    enable: k => state.set(k, true),
+    disable: k => state.set(k, false),
+    createBuffer: () => ({}), createVertexArray: () => ({}), createFramebuffer: () => ({}),
+    createShader: () => ({}), createProgram: () => ({}), getUniformLocation: () => ({}),
+    getShaderParameter: () => true, getProgramParameter: () => true,
+    shaderSource: (_, source) => shaders.push(source),
+    texImage2D(...args) {
+      if (args.at(-1) === null) return
+      uploads.push({ args, space: gl.unpackColorSpace, flip: state.get(gl.UNPACK_FLIP_Y_WEBGL) })
+      assert.equal(state.get(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL), false)
+      assert.equal(state.get(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL), gl.BROWSER_DEFAULT_WEBGL)
+      assert.equal(state.get(gl.UNPACK_ALIGNMENT), 4)
+    },
+    drawArrays() {
+      assert.deepEqual(state.get(gl.COLOR_WRITEMASK), [true, true, true, true])
+      for (const key of flags) assert.equal(state.get(key), false)
+      assert.equal(state.get(gl.SAMPLER_BINDING), null)
+      assert.equal(state.get(gl.PIXEL_UNPACK_BUFFER_BINDING), null)
+      assert.deepEqual(state.get(gl.VIEWPORT), [0, 0, 1, 2])
+      assert.ok(state.get(gl.DRAW_FRAMEBUFFER_BINDING))
+      calls.push(['convert'])
+    },
+  })
+  for (const fn of ['bufferData', 'enableVertexAttribArray', 'vertexAttribPointer', 'framebufferTexture2D',
+    'compileShader', 'attachShader', 'bindAttribLocation', 'linkProgram', 'uniform1i', 'deleteShader']) gl[fn] = () => {}
+  for (const fn of ['deleteFramebuffer', 'deleteBuffer', 'deleteVertexArray', 'deleteProgram']) gl[fn] = () => deleted.push(fn)
+  return { backend, renderer, gl, Canvas, Photo, snapshot, uploads, shaders, deletedTextures, deleted, calls }
+}
+
+test('Display P3 canvas uses extended sRGB conversion and restores the shared GL context', t => {
+  const { backend, renderer, gl, Canvas, snapshot, uploads, shaders, deletedTextures, deleted, calls } = mediaFixture(t)
+  const canvas = new Canvas()
+  const context2d = { canvas, getContextAttributes: () => ({ colorSpace: 'display-p3' }) }
+  const before = snapshot()
+  const upload = () => backend.updateTextureFromSource('imageTex_step_1', canvas, { context2d })
+  assert.deepEqual(upload(), { width: 1, height: 2 })
+  const info = backend.textures.get('imageTex_step_1')
+  assert.equal(info.format, 'rgba16f')
+  assert.equal(renderer.properties.get(info.texture).__webglTexture, info.externalGL)
+  assert.equal(uploads[0].space, 'display-p3')
+  assert.equal(uploads[0].flip, false)
+  assert.equal(uploads[0].args[2], gl.RGBA16F)
+  assert.equal(uploads[0].args.at(-2), gl.HALF_FLOAT)
+  assert.equal(uploads[0].args.at(-1), canvas)
+  const shader = shaders.find(s => s.includes('nmDisplayP3ToSrgb'))
+  assert.match(shader, /vec4\(nmDisplayP3ToSrgb\(p3.rgb\), p3.a\)/)
+  assert.doesNotMatch(shader, /clamp\(/)
+  // The first column multiplies full Display P3 red, which exceeds sRGB.
+  const column = shader.match(/NM_DISPLAY_P3_TO_SRGB = mat3\(([^)]+)/)[1].split(',').map(Number)
+  assert.ok(column[0] > 1 && column[1] < 0 && column[2] < 0)
+  assert.deepEqual(snapshot(), before)
+  upload()
+  assert.equal(backend.textures.get('imageTex_step_1').externalGL, info.externalGL)
+  assert.equal(calls.filter(([k]) => k === 'convert').length, 2)
+  backend.gamutOf = () => 'srgb'
+  upload()
+  assert.equal(backend.textures.get('imageTex_step_1').format, 'rgba8')
+  assert.equal(uploads.at(-1).space, 'srgb')
+  assert.equal(uploads.at(-1).args.at(-2), gl.UNSIGNED_BYTE)
+  assert.deepEqual(snapshot(), before)
+  assert.ok(deletedTextures.includes(info.externalGL))
+  assert.equal(deletedTextures.length, 2)
+  backend.destroy()
+  assert.equal(deletedTextures.length, 3)
+  assert.deepEqual(deleted.sort(), ['deleteBuffer', 'deleteFramebuffer', 'deleteProgram', 'deleteVertexArray'])
+})
+
+test('Display P3 photo fallback reads tagged ImageData and reverses straight rows once', t => {
+  const { backend, gl, Photo, uploads, snapshot } = mediaFixture(t)
+  delete gl.unpackColorSpace
+  const photo = new Photo()
+  const data = new Uint8ClampedArray([255, 0, 0, 128, 0, 255, 0, 255])
+  const ctx = {
+    getContextAttributes: () => ({ colorSpace: 'display-p3' }),
+    drawImage: source => assert.equal(source, photo),
+    getImageData(x, y, w, h, { colorSpace }) {
+      assert.equal(colorSpace, 'display-p3')
+      return { width: w, height: h, colorSpace, data }
+    },
+  }
+  photo.ownerDocument = { createElement: () => ({ getContext: () => ctx }) }
+  const before = snapshot()
+  backend.updateTextureFromSource('photo', photo)
+  assert.equal(backend.textures.get('photo').format, 'rgba16f')
+  assert.equal(uploads[0].args[2], gl.RGBA8)
+  assert.equal(uploads[0].flip, false)
+  assert.deepEqual([...uploads[0].args.at(-1)], [0, 255, 0, 255, 255, 0, 0, 128])
+  assert.deepEqual(snapshot(), before)
+  backend.destroy()
+})
+
+test('Display P3 program keeps camera frames and sRGB canvases on the default upload', t => {
+  const { backend, gl, Canvas, uploads, calls, snapshot } = mediaFixture(t)
+  const canvas = new Canvas()
+  const before = snapshot()
+  backend.updateTextureFromSource('canvas', canvas, {
+    context2d: { canvas, getContextAttributes: () => ({ colorSpace: 'srgb' }) },
+  })
+  backend.updateTextureFromSource('video', new MockVideoFrame({ displayWidth: 1, displayHeight: 2 }))
+  assert.equal(calls.some(([k]) => k === 'convert'), false)
+  assert.equal(uploads.length, 2)
+  for (const { args, space } of uploads) {
+    assert.equal(args.at(-2), gl.UNSIGNED_BYTE)
+    assert.equal(space, 'srgb')
+  }
+  assert.deepEqual(snapshot(), before)
+  backend.destroy()
+})
+
+for (const method of ['texImage2D', 'drawArrays']) {
+  test(`Display P3 restores host state and discards new resources on ${method} failure`, t => {
+    const { backend, gl, Canvas, snapshot, deletedTextures } = mediaFixture(t)
+    const canvas = new Canvas()
+    const before = snapshot()
+    const orig = gl[method]
+    gl[method] = (...args) => {
+      if (method === 'texImage2D' && args.at(-1) === null) return orig(...args)
+      throw new Error('media failure')
+    }
+    assert.throws(() => backend.updateTextureFromSource('photo', canvas), /media failure/)
+    assert.deepEqual(snapshot(), before)
+    assert.equal(backend.textures.has('photo'), false)
+    assert.equal(deletedTextures.length, 2)
+    backend.destroy()
+  })
+}
+
+test('Display P3 texture moves keep the uploaded resource through a failed resize', t => {
+  const { backend, Canvas, gl, snapshot, deletedTextures, deleted } = mediaFixture(t)
+  const source = new Canvas()
+  const before = snapshot()
+  backend.updateTextureFromSource('input', source)
+  const first = backend.textures.get('input')
+  assert.equal(backend.moveTexture('input', 'moved'), true)
+  const draw = gl.drawArrays
+  gl.drawArrays = () => { throw new Error('resize failed') }
+  source.width = 2
+  assert.throws(() => backend.updateTextureFromSource('moved', source), /resize failed/)
+  assert.equal(backend.textures.get('moved'), first)
+  assert.ok(!deletedTextures.includes(first.externalGL))
+  assert.deepEqual(snapshot(), before)
+  gl.drawArrays = draw
+  source.width = 1
+  backend.updateTextureFromSource('moved', source)
+  assert.equal(backend.textures.get('moved').externalGL, first.externalGL)
+  backend.updateTextureFromSource('input', source)
+  assert.notEqual(backend.textures.get('input').externalGL, first.externalGL)
+  backend.setExternalTexture('moved', new Texture(), 1, 2)
+  assert.ok(deletedTextures.includes(first.externalGL))
+  backend.destroy()
+  assert.equal(deleted.filter(fn => fn === 'deleteFramebuffer').length, 3)
+  assert.equal(new Set(deletedTextures).size, 6)
+  assert.equal(deletedTextures.length, 6)
+})
+
+test('Display P3 upload retains the byte path without a float render target', t => {
+  const { backend, gl, Canvas, snapshot, calls, uploads } = mediaFixture(t)
+  gl.getExtension = () => null
+  const before = snapshot()
+  backend.updateTextureFromSource('input', new Canvas())
+  assert.equal(backend.textures.get('input').format, 'rgba8')
+  assert.equal(uploads[0].args.at(-2), gl.UNSIGNED_BYTE)
+  assert.ok(!calls.some(([name]) => name === 'convert'))
+  assert.deepEqual(snapshot(), before)
+  backend.destroy()
+})

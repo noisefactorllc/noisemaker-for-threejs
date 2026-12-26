@@ -38,29 +38,79 @@ void main() { fragColor = texture(tex, v_texCoord); }
 
 // Three.js leaves the last texture's unpack settings active. Restore the
 // host binding and pixel store directly so its renderer cache stays valid.
-function uploadTexture2D(gl, handle, filter, flipY, ...image) {
+function withUnpackState(gl, action) {
   const binding = gl.getParameter(gl.TEXTURE_BINDING_2D)
   const flip = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL)
   const premultiply = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL)
   const alignment = gl.getParameter(gl.UNPACK_ALIGNMENT)
   const conversion = gl.getParameter(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL)
   try {
-    gl.bindTexture(gl.TEXTURE_2D, handle)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flipY)
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL)
-    gl.texImage2D(gl.TEXTURE_2D, 0, ...image)
+    return action()
   } finally {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip)
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply)
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment)
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, conversion)
     gl.bindTexture(gl.TEXTURE_2D, binding)
+  }
+}
+
+function uploadTexture2D(gl, handle, filter, flipY, ...image) {
+  withUnpackState(gl, () => {
+    gl.bindTexture(gl.TEXTURE_2D, handle)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flipY)
+    gl.texImage2D(gl.TEXTURE_2D, 0, ...image)
+  })
+}
+
+// The pinned media converter draws with raw GL on unit zero. Leave the
+// renderer's state cache valid, including separate read and draw targets.
+function withMediaState(gl, action) {
+  const active = gl.getParameter(gl.ACTIVE_TEXTURE)
+  const program = gl.getParameter(gl.CURRENT_PROGRAM)
+  const vao = gl.getParameter(gl.VERTEX_ARRAY_BINDING)
+  const buffer = gl.getParameter(gl.ARRAY_BUFFER_BINDING)
+  const unpack = gl.getParameter(gl.PIXEL_UNPACK_BUFFER_BINDING)
+  const draw = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING)
+  const read = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING)
+  const viewport = gl.getParameter(gl.VIEWPORT)
+  const mask = gl.getParameter(gl.COLOR_WRITEMASK)
+  const enabled = [gl.BLEND, gl.SCISSOR_TEST, gl.DEPTH_TEST, gl.STENCIL_TEST, gl.CULL_FACE,
+    gl.RASTERIZER_DISCARD].filter(cap => gl.isEnabled(cap))
+  const layout = [gl.UNPACK_ROW_LENGTH, gl.UNPACK_SKIP_PIXELS, gl.UNPACK_SKIP_ROWS]
+    .map(key => [key, gl.getParameter(key)])
+  gl.activeTexture(gl.TEXTURE0)
+  try {
+    const sampler = gl.getParameter(gl.SAMPLER_BINDING)
+    try {
+      gl.bindSampler(0, null)
+      gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, null)
+      for (const [key] of layout) gl.pixelStorei(key, 0)
+      for (const cap of enabled) gl.disable(cap)
+      gl.colorMask(true, true, true, true)
+      return withUnpackState(gl, action)
+    } finally {
+      gl.bindSampler(0, sampler)
+    }
+  } finally {
+    gl.activeTexture(active)
+    gl.useProgram(program)
+    gl.bindVertexArray(vao)
+    gl.bindBuffer(gl.ARRAY_BUFFER, buffer)
+    gl.bindBuffer(gl.PIXEL_UNPACK_BUFFER, unpack)
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw)
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read)
+    gl.viewport(...viewport)
+    gl.colorMask(...mask)
+    for (const cap of enabled) gl.enable(cap)
+    for (const [key, value] of layout) gl.pixelStorei(key, value)
   }
 }
 
@@ -426,7 +476,7 @@ export class ThreeBackend extends Backend {
     if (info?.topDownTarget) info.topDownTarget.dispose()
     // Free a raw GL handle WE created for an HTML/canvas source (updateTextureFromSource);
     // never the caller's bound GPU texture (setExternalTexture) — that's owned elsewhere.
-    if (info?.externalGL) this.gl.deleteTexture(info.externalGL)
+    if (info?.externalGL) this._releaseUpload(info)
     if (info?.target) this._releaseMeshDepth(info.target)
     this.textures.delete(id)
   }
@@ -1176,7 +1226,7 @@ export class ThreeBackend extends Backend {
   setExternalTexture(id, texture, width, height) {
     const existing = this.textures.get(id)
     if (existing && !existing.external) this.destroyTexture(id) // replace an owned RT
-    else if (existing?.externalGL) this.gl.deleteTexture(existing.externalGL)
+    else if (existing?.externalGL) this._releaseUpload(existing)
     const w = width ?? texture?.image?.width ?? this.width ?? 0
     const h = height ?? texture?.image?.height ?? this.height ?? 0
     const mediaTopDown = MEDIA_INPUT_ID.test(id)
@@ -1197,6 +1247,38 @@ export class ThreeBackend extends Backend {
     })
   }
 
+  // Reuse the engine's native P3 upload, tagged photo fallback and signed
+  // conversion shader. Key by wrapper UUID so moveTexture can rename the input.
+  _uploadMedia(id, source, options) {
+    const gl = this.gl
+    const previous = this.textures.get(id)
+    const texture = previous?.mediaUpload ? previous.texture : new THREE.Texture()
+    const media = this._mediaBackend ??= new WebGL2Backend(gl)
+    const size = withMediaState(gl, () => {
+      if (!media.fullscreenVAO) {
+        media.fullscreenVAO = media.createFullscreenVAO()
+        media.gamutOf = () => 'p3'
+      }
+      return media.updateTextureFromSource(texture.uuid, source, options)
+    })
+    const record = media.textures.get(texture.uuid)
+    if (!record) return size
+    if (previous && !previous.mediaUpload) this.destroyTexture(id)
+    const props = this.renderer.properties.get(texture)
+    props.__webglTexture = record.handle
+    props.__webglInit = true
+    this.textures.set(id, {
+      texture, external: true, isExternal: true, externalGL: record.handle,
+      mediaUpload: true, width: record.width, height: record.height, format: record.format,
+    })
+    return size
+  }
+
+  _releaseUpload(info) {
+    if (info.mediaUpload) this._mediaBackend.destroyTexture(info.texture.uuid)
+    else this.gl.deleteTexture(info.externalGL)
+  }
+
   // Upload an HTML video/image/canvas/ImageBitmap/VideoFrame as a sampleable input (Canvas2D
   // overlays like fibers/scratches/strayHair, media effects, NoisemakerPass non-RT
   // sources). We do the raw-GL upload OURSELVES — byte-identical to the reference
@@ -1212,7 +1294,9 @@ export class ThreeBackend extends Backend {
     const flipY = opts.flipY === undefined ? !MEDIA_INPUT_ID.test(id) : opts.flipY !== false
 
     let width, height
+    let domSource = true
     if (typeof VideoFrame === 'function' && source instanceof VideoFrame) {
+      domSource = false
       width = source.displayWidth
       height = source.displayHeight
       const rect = source.visibleRect
@@ -1232,6 +1316,7 @@ export class ThreeBackend extends Backend {
       width = source.width
       height = source.height
     } else if (source && typeof source.width === 'number' && typeof source.height === 'number') {
+      domSource = false
       width = source.width
       height = source.height
     } else {
@@ -1243,7 +1328,15 @@ export class ThreeBackend extends Backend {
       return { width: 0, height: 0 }
     }
 
+    if (domSource && this.gamutOf?.() === 'p3' && gl.getExtension('EXT_color_buffer_float')) {
+      return this._uploadMedia(id, source, { ...opts, flipY })
+    }
+
     let info = this.textures.get(id)
+    if (info?.mediaUpload) {
+      this.destroyTexture(id)
+      info = null
+    }
     // Replacing an owned record (RT or data texture) releases the old GPU resource —
     // same contract as setExternalTexture; overwriting silently would leak it.
     if (info?.target && !info.external) this.destroyTexture(id)
@@ -1289,7 +1382,7 @@ export class ThreeBackend extends Backend {
     }
     // Replacing an owned record releases the old GPU resource (RT or raw handle).
     if (info?.target && !info.external) this.destroyTexture(id)
-    else if (info?.externalGL) this.gl.deleteTexture(info.externalGL)
+    else if (info?.externalGL) this._releaseUpload(info)
     else if (info?.dataTexture) info.dataTexture.dispose()
     if (info?.topDownTarget) info.topDownTarget.dispose()
     const tex = new THREE.DataTexture(data, width, height, THREE.RGBAFormat, THREE.FloatType)
@@ -1321,8 +1414,8 @@ export class ThreeBackend extends Backend {
       info.topDownTarget.dispose()
       info.topDownTarget = null
     }
-    if (!info?.externalGL || info.width !== width || info.height !== height) {
-      if (info?.externalGL) gl.deleteTexture(info.externalGL)
+    if (!info?.externalGL || info.mediaUpload || info.width !== width || info.height !== height) {
+      if (info?.externalGL) this._releaseUpload(info)
       const handle = gl.createTexture()
       const tex = new THREE.Texture()
       const props = this.renderer.properties.get(tex)
@@ -1449,6 +1542,8 @@ export class ThreeBackend extends Backend {
 
   destroy() {
     for (const id of Array.from(this.textures.keys())) this.destroyTexture(id)
+    this._mediaBackend?.destroy()
+    this._mediaBackend = null
     for (const program of this.programs.values()) this.releaseProgram(program)
     this.programs.clear()
     // Release what the per-frame paths accumulate; without this, disposing a pipeline
