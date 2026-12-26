@@ -58,13 +58,25 @@ export class NoisemakerPass {
         legacyEditions: this._legacyEditions,
       })
       if (generation !== this._lifecycleGeneration) return null
+      const { width, height } = this
       pipeline = await createThreePipeline(graph, {
         renderer: this.renderer,
-        width: this.width,
-        height: this.height,
+        width,
+        height,
         presentToScreen: false,
       })
+      // EffectComposer can change the size while the replacement initializes.
+      if (generation === this._lifecycleGeneration && (width !== this.width || height !== this.height)) {
+        pipeline.resize(this.width, this.height)
+      }
     } catch (error) {
+      if (pipeline) {
+        try {
+          pipeline.dispose()
+        } catch (disposeError) {
+          console.warn('Failed to dispose a NoisemakerPass pipeline after resize failure', disposeError)
+        }
+      }
       if (generation !== this._lifecycleGeneration) return null
       throw error
     }

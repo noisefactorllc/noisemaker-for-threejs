@@ -39,9 +39,9 @@ function interceptPipelineInit() {
   const pending = []
   const disposed = []
   let waiter = null
-  Pipeline.prototype.init = function () {
+  Pipeline.prototype.init = function (width, height) {
     const gate = deferred()
-    pending.push({ pipeline: this, ...gate })
+    pending.push({ pipeline: this, width, height, ...gate })
     waiter?.()
     waiter = null
     return gate.promise
@@ -109,3 +109,88 @@ for (const [name, Wrapper] of [
     }
   })
 }
+
+function createPass(t) {
+  const intercepted = interceptPipelineInit()
+  const pass = new NoisemakerPass({ getContext: () => ({}) }, { width: 120, height: 50 })
+  t.after(() => {
+    pass.dispose()
+    intercepted.restore()
+  })
+  return { pass, intercepted }
+}
+
+test('NoisemakerPass applies the latest size received during first pipeline init', async (t) => {
+  const { pass, intercepted } = createPass(t)
+  const compiling = pass.compile(firstDsl)
+  const first = await intercepted.next()
+  const resize = t.mock.method(first.pipeline, 'resize', () => {})
+  pass.setSize(122, 50)
+  pass.setSize(126, 50)
+  first.resolve()
+  await compiling
+  assert.equal(pass.pipeline, first.pipeline)
+  assert.deepEqual(resize.mock.calls.map((call) => call.arguments), [[126, 50]])
+})
+
+test('NoisemakerPass resizes both the active and incoming pipelines during recompile', async (t) => {
+  const { pass, intercepted } = createPass(t)
+  const compiling = pass.compile(firstDsl)
+  pass.setSize(126, 50)
+  const first = await intercepted.next()
+  assert.deepEqual([first.width, first.height], [126, 50])
+  const activeResize = t.mock.method(first.pipeline, 'resize', () => {})
+  first.resolve()
+  await compiling
+  assert.equal(activeResize.mock.callCount(), 0)
+
+  const recompiling = pass.compile(secondDsl)
+  const next = await intercepted.next()
+  const resize = t.mock.method(next.pipeline, 'resize', () => {})
+  pass.setSize(126, 60)
+  assert.deepEqual(activeResize.mock.calls[0].arguments, [126, 60])
+  next.resolve()
+  await recompiling
+  assert.equal(pass.pipeline, next.pipeline)
+  assert.deepEqual(resize.mock.calls.map((call) => call.arguments), [[126, 60]])
+  assert.deepEqual(intercepted.disposed, [first.pipeline])
+})
+
+for (const action of ['dispose', 'recompile']) {
+  test(`NoisemakerPass skips stale resize after ${action}`, async (t) => {
+    const { pass, intercepted } = createPass(t)
+    const compiling = pass.compile(firstDsl)
+    const first = await intercepted.next()
+    const resize = t.mock.method(first.pipeline, 'resize', () => {})
+    pass.setSize(126, 50)
+    if (action === 'dispose') pass.dispose()
+    else {
+      const recompiling = pass.compile(secondDsl)
+      const next = await intercepted.next()
+      next.resolve()
+      await recompiling
+    }
+    first.resolve()
+    assert.equal(await compiling, null)
+    assert.equal(resize.mock.callCount(), 0)
+    assert.deepEqual(intercepted.disposed, [first.pipeline])
+  })
+}
+
+test('NoisemakerPass discards a replacement if its pending resize fails', async (t) => {
+  const { pass, intercepted } = createPass(t)
+  const compiling = pass.compile(firstDsl)
+  const first = await intercepted.next()
+  t.mock.method(first.pipeline, 'resize', () => {})
+  first.resolve()
+  const graph = await compiling
+  const recompiling = pass.compile(secondDsl)
+  const next = await intercepted.next()
+  t.mock.method(next.pipeline, 'resize', () => { throw new Error('resize failed') })
+  pass.setSize(126, 50)
+  next.resolve()
+  await assert.rejects(recompiling, /resize failed/)
+  assert.equal(pass.pipeline, first.pipeline)
+  assert.equal(pass.graph, graph)
+  assert.deepEqual(intercepted.disposed, [next.pipeline])
+})
