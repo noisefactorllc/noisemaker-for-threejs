@@ -430,6 +430,7 @@ export class ThreeBackend extends Backend {
     if (this.textures.has(id)) this.destroyTexture(id)
     const width = spec.width | 0
     const height = spec.height | 0
+    const mipLevels = spec.mipmaps === true ? 1 + Math.floor(Math.log2(Math.max(1, width, height))) : 1
     const rt = new THREE.WebGLRenderTarget(width, height, {
       type: formatToType(spec.format),
       format: THREE.RGBAFormat,
@@ -437,13 +438,21 @@ export class ThreeBackend extends Backend {
       stencilBuffer: false,
       // Reference 2D textures are NEAREST + CLAMP_TO_EDGE (webgl2.js). Parity-critical.
       magFilter: THREE.NearestFilter,
-      minFilter: THREE.NearestFilter,
+      minFilter: mipLevels > 1 ? THREE.LinearMipmapLinearFilter : THREE.NearestFilter,
       wrapS: THREE.ClampToEdgeWrapping,
       wrapT: THREE.ClampToEdgeWrapping,
       generateMipmaps: false,
     })
     rt.texture.colorSpace = THREE.NoColorSpace
-    const info = { target: rt, texture: rt.texture, width, height, format: spec.format, handle: rt }
+    // Three allocates and disposes one framebuffer per explicit level, including
+    // level zero. Keep automatic box filtering off, especially on float targets.
+    if (mipLevels > 1) {
+      rt.texture.mipmaps = Array.from({ length: mipLevels }, (_, level) => ({
+        width: Math.max(1, width >> level), height: Math.max(1, height >> level),
+      }))
+    }
+    const info = { target: rt, texture: rt.texture, width, height, format: spec.format, handle: rt,
+      mipLevels, mipmaps: mipLevels > 1 }
     this.textures.set(id, info)
     // Initialize to transparent black, like the reference webgl2 createTexture/createFBO.
     // three.js leaves new RTs uninitialized; state sims (e.g. cellularAutomata) would
@@ -462,6 +471,42 @@ export class ThreeBackend extends Backend {
    */
   clearTargetTransparent(target) {
     this._withTarget(target, () => this._clearPassColor())
+  }
+
+  // Match the portable WebGL2 nearest chain. Only borrow framebuffer bindings;
+  // leave Three's active target, texture units and viewport untouched.
+  generateMipmaps(ids) {
+    const gl = this.gl
+    for (const id of ids) {
+      const info = this.textures.get(id)
+      if (!info?.mipmaps || !info.target || info.is3D) continue
+      const levels = info.texture.mipmaps
+      const fbos = this.renderer.properties.get(info.target).__webglFramebuffer
+      if (!Array.isArray(fbos) || fbos.length !== info.mipLevels || fbos.some(fbo => !fbo)) {
+        throw new Error(`Missing mip framebuffers for ${id}`)
+      }
+      const read = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING)
+      const draw = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING)
+      const scissor = gl.isEnabled(gl.SCISSOR_TEST)
+      try {
+        if (scissor) gl.disable(gl.SCISSOR_TEST)
+        for (let i = 1; i < levels.length; i++) {
+          const src = levels[i - 1], dst = levels[i]
+          gl.bindFramebuffer(gl.READ_FRAMEBUFFER, fbos[i - 1])
+          gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, fbos[i])
+          gl.blitFramebuffer(0, 0, src.width, src.height, 0, 0, dst.width, dst.height, gl.COLOR_BUFFER_BIT, gl.NEAREST)
+        }
+      } finally {
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, read)
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, draw)
+        if (scissor) gl.enable(gl.SCISSOR_TEST)
+      }
+    }
+  }
+
+  _baseFramebuffer(target) {
+    const fbo = this.renderer.properties.get(target).__webglFramebuffer
+    return Array.isArray(fbo) ? fbo[0] : fbo
   }
 
   createTexture3D(id, _spec) {
@@ -1470,7 +1515,7 @@ export class ThreeBackend extends Backend {
   // created depthBuffer:false). Mirrors the reference webgl2 ensureDepthBuffer.
   ensureMeshDepth(rt) {
     const gl = this.gl
-    const fbo = this.renderer.properties.get(rt).__webglFramebuffer
+    const fbo = this._baseFramebuffer(rt)
     // Keyed by the render target (not the raw FBO handle) so _releaseMeshDepth can
     // retire the renderbuffer when destroyTexture disposes the target.
     let rec = this._meshDepth?.get(rt)
@@ -1531,7 +1576,7 @@ export class ThreeBackend extends Backend {
         this._renderScene(scene)
       } finally {
         if (target) {
-          const fbo = this.renderer.properties.get(target).__webglFramebuffer
+          const fbo = this._baseFramebuffer(target)
           gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
           gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, null)
         }
