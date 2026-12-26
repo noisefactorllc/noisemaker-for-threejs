@@ -14,6 +14,7 @@
  * The program runs offscreen (presentToScreen:false) and its result is blitted into the
  * composer's writeBuffer (or the screen when `renderToScreen`).
  */
+import { withRendererState } from '../backend/three-backend.js'
 import { compileDsl } from '../engine-browser.js'
 import { createThreePipeline } from '../runtime/create-three-pipeline.js'
 
@@ -143,9 +144,11 @@ export class NoisemakerPass {
     this._elapsed += deltaTime
     const t =
       this.time != null ? this.time : this.loopDuration > 0 ? (this._elapsed / this.loopDuration) % 1 : 0
-    this.pipeline.render(t)
-    const out = this.pipeline.backend.getPresentedTexture()
-    this.pipeline.backend.blitToTarget(out, this.renderToScreen ? null : writeBuffer)
+    withRendererState(this.renderer, () => {
+      this.pipeline.render(t)
+      const out = this.pipeline.backend.getPresentedTexture()
+      this.pipeline.backend.blitToTarget(out, this.renderToScreen ? null : writeBuffer)
+    })
   }
 
   /** State key for one named resource of a keyed (`_id:`) element, or null. */

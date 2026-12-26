@@ -8,6 +8,7 @@
  * `material.map = nmTex.texture` once and it stays valid across ping-pong frames.
  */
 import * as THREE from 'three'
+import { withRendererState } from '../backend/three-backend.js'
 import { compileDsl } from '../engine-browser.js'
 import { createThreePipeline } from '../runtime/create-three-pipeline.js'
 
@@ -79,9 +80,11 @@ export class NoisemakerTexture {
 
   /** Advance one frame at normalized time t (0..1) and refresh the output texture. */
   update(t = 0) {
-    this.pipeline.render(t)
-    const src = this.pipeline.backend.getPresentedTexture()
-    if (src) this.pipeline.backend.blitToTarget(src, this.outputRT)
+    withRendererState(this.renderer, () => {
+      this.pipeline.render(t)
+      const src = this.pipeline.backend.getPresentedTexture()
+      if (src) this.pipeline.backend.blitToTarget(src, this.outputRT)
+    })
   }
 
   /** Stable THREE.Texture holding the latest frame. */
@@ -92,10 +95,11 @@ export class NoisemakerTexture {
   /** Read back the output texture as linear float (for parity verification). */
   readPixels() {
     const gl = this.renderer.getContext()
-    this.renderer.setRenderTarget(this.outputRT)
     const data = new Float32Array(this.width * this.height * 4)
-    gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.FLOAT, data)
-    this.renderer.setRenderTarget(null)
+    withRendererState(this.renderer, () => {
+      this.renderer.setRenderTarget(this.outputRT)
+      gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.FLOAT, data)
+    })
     return { width: this.width, height: this.height, data }
   }
 

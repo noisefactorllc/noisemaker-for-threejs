@@ -207,6 +207,22 @@ function resolveUniformAlias(name, uniforms) {
   return undefined
 }
 
+// Only synchronous draws and reads belong here. Never hold host state across an await.
+export function withRendererState(renderer, action) {
+  const target = renderer.getRenderTarget?.() ?? null
+  const face = renderer.getActiveCubeFace?.() ?? 0
+  const mip = renderer.getActiveMipmapLevel?.() ?? 0
+  const xr = renderer.xr
+  const enabled = xr?.enabled
+  try {
+    if (xr) xr.enabled = false
+    return action()
+  } finally {
+    if (xr) xr.enabled = enabled
+    renderer.setRenderTarget(target, face, mip)
+  }
+}
+
 export class ThreeBackend extends Backend {
   constructor(renderer, options = {}) {
     super({})
@@ -395,15 +411,7 @@ export class ThreeBackend extends Backend {
    * through setClearColor also keeps three's cached GL clear color in step.
    */
   clearTargetTransparent(target) {
-    const renderer = this.renderer
-    const previousColor = renderer.getClearColor(new THREE.Color())
-    const previousAlpha = renderer.getClearAlpha()
-    const previousTarget = renderer.getRenderTarget()
-    renderer.setRenderTarget(target)
-    renderer.setClearColor(0x000000, 0)
-    renderer.clear(true, false, false)
-    renderer.setClearColor(previousColor, previousAlpha)
-    renderer.setRenderTarget(previousTarget)
+    this._withTarget(target, () => this._clearPassColor())
   }
 
   createTexture3D(id, _spec) {
@@ -775,17 +783,38 @@ export class ThreeBackend extends Backend {
     gl.bindBuffer(gl.UNIFORM_BUFFER, null)
   }
 
-  // For effects with a uniformLayout (remap), set up + upload their std140 UBO.
-  // No-op for the ~180 effects without one. Called after bindMaterial, before draw.
-  syncUniformBlocks(pass, state, material) {
+  // Indexed bindings must stay live through the draw. Both bindBufferBase and
+  // bindBufferRange also change the generic binding, so restore it last.
+  withUniformBlocks(pass, state, material, draw) {
     const prog = this.programs.get(pass.program)
-    if (!prog?.spec?.uniformLayout) return
-    this.ensureUniformBlocks(prog, material)
-    if (!prog.uniformBlocks.length) return
-    const merged = {}
-    if (state.globalUniforms) Object.assign(merged, state.globalUniforms)
-    if (pass.uniforms) Object.assign(merged, pass.uniforms) // pass overrides global
-    this.updateUniformBlocks(prog, merged)
+    if (!prog?.spec?.uniformLayout) return draw()
+    const gl = this.gl
+    const previous = gl.getParameter(gl.UNIFORM_BUFFER_BINDING)
+    const saved = []
+    try {
+      this.ensureUniformBlocks(prog, material)
+      for (const { bindingPoint } of prog.uniformBlocks) {
+        const buffer = gl.getIndexedParameter(gl.UNIFORM_BUFFER_BINDING, bindingPoint)
+        const size = buffer ? gl.getIndexedParameter(gl.UNIFORM_BUFFER_SIZE, bindingPoint) : 0
+        const offset = size ? gl.getIndexedParameter(gl.UNIFORM_BUFFER_START, bindingPoint) : 0
+        saved.push({ bindingPoint, buffer, size, offset })
+      }
+      if (saved.length) this.updateUniformBlocks(prog, { ...state.globalUniforms, ...pass.uniforms })
+      return draw()
+    } finally {
+      for (const { bindingPoint, buffer, size, offset } of saved) {
+        if (size) gl.bindBufferRange(gl.UNIFORM_BUFFER, bindingPoint, buffer, offset, size)
+        else gl.bindBufferBase(gl.UNIFORM_BUFFER, bindingPoint, buffer)
+      }
+      gl.bindBuffer(gl.UNIFORM_BUFFER, previous)
+    }
+  }
+
+  _withTarget(target, action) {
+    return withRendererState(this.renderer, () => {
+      this.renderer.setRenderTarget(target)
+      return action()
+    })
   }
 
   // Scope autoClear to the draw. A failed pass may never reach endFrame.
@@ -828,9 +857,7 @@ export class ThreeBackend extends Backend {
     }
     this.mediaTopDownMaterial.uniforms.tex.value = info.texture
     this.mesh.material = this.mediaTopDownMaterial
-    this.renderer.setRenderTarget(info.topDownTarget)
-    this._renderScene(this.scene)
-    this.renderer.setRenderTarget(null)
+    this._withTarget(info.topDownTarget, () => this._renderScene(this.scene))
   }
 
   endFrame() {}
@@ -939,10 +966,11 @@ export class ThreeBackend extends Backend {
       this.renderer.getClearColor(prevColor)
       prevAlpha = this.renderer.getClearAlpha()
     }
-    this.renderer.setClearColor(0x000000, 0)
-    this.renderer.clear(true, false, false)
-    if (hasClearGetters) {
-      this.renderer.setClearColor(prevColor, prevAlpha)
+    try {
+      this.renderer.setClearColor(0x000000, 0)
+      this.renderer.clear(true, false, false)
+    } finally {
+      if (hasClearGetters) this.renderer.setClearColor(prevColor, prevAlpha)
     }
   }
 
@@ -953,22 +981,22 @@ export class ThreeBackend extends Backend {
     const outputKeys = Object.keys(pass.outputs || {})
     const isMRT = pass.drawBuffers > 1 || outputKeys.length > 1
     const material = this.bindMaterial(pass, state)
-    this.syncUniformBlocks(pass, state, material) // std140 UBO (remap); no-op otherwise
+    return this.withUniformBlocks(pass, state, material, () => {
+      if (isMRT) return this.executeMRT(pass, state, outputKeys, material)
+      if (pass.drawMode === 'points' || pass.drawMode === 'billboards') {
+        return this.executePoints(pass, state, material)
+      }
+      if (pass.drawMode === 'triangles') {
+        return this.executeTriangles(pass, state, material)
+      }
 
-    if (isMRT) return this.executeMRT(pass, state, outputKeys, material)
-    if (pass.drawMode === 'points' || pass.drawMode === 'billboards') {
-      return this.executePoints(pass, state, material)
-    }
-    if (pass.drawMode === 'triangles') {
-      return this.executeTriangles(pass, state, material)
-    }
-
-    this.mesh.material = material
-    this.renderer.setRenderTarget(this.resolveOutputTarget(pass, state))
-    this._applyPassViewport(pass)
-    if (pass.clear) this._clearPassColor()
-    this._renderScene(this.scene)
-    this.renderer.setRenderTarget(null)
+      this.mesh.material = material
+      this._withTarget(this.resolveOutputTarget(pass, state), () => {
+        this._applyPassViewport(pass)
+        if (pass.clear) this._clearPassColor()
+        this._renderScene(this.scene)
+      })
+    })
   }
 
   // Resolve an output id (handling global-surface write resolution) to its texture info.
@@ -1011,17 +1039,17 @@ export class ThreeBackend extends Backend {
     const host = this.getMRTHost(n, w, h)
 
     this.mesh.material = material
-    this.renderer.setRenderTarget(host) // sets up FBO + drawBuffers[0..n-1] + viewport
-    const fbo = this.renderer.properties.get(host).__webglFramebuffer
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-    for (let i = 0; i < n; i++) {
-      const glTex = this.renderer.properties.get(outInfos[i].texture).__webglTexture
-      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, glTex, 0)
-    }
-    this._applyPassViewport(pass)
-    if (pass.clear) this._clearPassColor()
-    this._renderScene(this.scene) // writes to our re-attached textures
-    this.renderer.setRenderTarget(null)
+    this._withTarget(host, () => {
+      const fbo = this.renderer.properties.get(host).__webglFramebuffer
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+      for (let i = 0; i < n; i++) {
+        const glTex = this.renderer.properties.get(outInfos[i].texture).__webglTexture
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + i, gl.TEXTURE_2D, glTex, 0)
+      }
+      this._applyPassViewport(pass)
+      if (pass.clear) this._clearPassColor()
+      this._renderScene(this.scene) // writes to our re-attached textures
+    })
   }
 
   // Points / billboards draw: agents scatter to an accumulation target. The VS reads
@@ -1046,11 +1074,11 @@ export class ThreeBackend extends Backend {
     const scene = (this._drawScene ||= new THREE.Scene())
     scene.clear()
     scene.add(drawObj)
-    this.renderer.setRenderTarget(this.resolveOutputTarget(pass, state))
-    this._applyPassViewport(pass)
-    if (pass.clear) this._clearPassColor()
-    this._renderScene(scene)
-    this.renderer.setRenderTarget(null)
+    this._withTarget(this.resolveOutputTarget(pass, state), () => {
+      this._applyPassViewport(pass)
+      if (pass.clear) this._clearPassColor()
+      this._renderScene(scene)
+    })
   }
 
   resolvePointCount(pass, state) {
@@ -1082,8 +1110,7 @@ export class ThreeBackend extends Backend {
     // On-screen blit for live use (NOT on the parity path; readback reads the RT).
     this.presentMaterial.uniforms.tex.value = info.texture
     this.mesh.material = this.presentMaterial
-    this.renderer.setRenderTarget(null)
-    this._renderScene(this.scene)
+    this._withTarget(null, () => this._renderScene(this.scene))
   }
 
   /** The texture last presented by the pipeline (current render-surface read buffer). */
@@ -1096,9 +1123,7 @@ export class ThreeBackend extends Backend {
     if (!srcTexture || !this.presentMaterial) return
     this.presentMaterial.uniforms.tex.value = srcTexture
     this.mesh.material = this.presentMaterial
-    this.renderer.setRenderTarget(dstTarget)
-    this._renderScene(this.scene)
-    this.renderer.setRenderTarget(null)
+    this._withTarget(dstTarget, () => this._renderScene(this.scene))
   }
 
   /**
@@ -1113,10 +1138,8 @@ export class ThreeBackend extends Backend {
     if (!info) throw new Error(`readPixels: no texture ${id}`)
     const { target, width, height } = info
     const gl = this.gl
-    this.renderer.setRenderTarget(target) // binds target's framebuffer
     const buf = new Float32Array(width * height * 4)
-    gl.readPixels(0, 0, width, height, gl.RGBA, gl.FLOAT, buf)
-    this.renderer.setRenderTarget(null)
+    this._withTarget(target, () => gl.readPixels(0, 0, width, height, gl.RGBA, gl.FLOAT, buf))
     return { width, height, data: buf }
   }
 
@@ -1127,9 +1150,7 @@ export class ThreeBackend extends Backend {
     if (!src || !dst || !this.presentMaterial) return
     this.presentMaterial.uniforms.tex.value = src.texture
     this.mesh.material = this.presentMaterial
-    this.renderer.setRenderTarget(dst.target)
-    this._renderScene(this.scene)
-    this.renderer.setRenderTarget(null)
+    this._withTarget(dst.target, () => this._renderScene(this.scene))
   }
 
   // Move a texture record to a new key (mirrors reference webgl2.moveTexture),
@@ -1407,20 +1428,23 @@ export class ThreeBackend extends Backend {
     const scene = (this._triScene ||= new THREE.Scene())
     scene.clear()
     scene.add(mesh)
-    this.renderer.setRenderTarget(target)
-    if (target) this.ensureMeshDepth(target)
-    this._applyPassViewport(pass)
-    if (pass.clear) this._clearPassColor()
-    gl.depthMask(true)
-    gl.clear(gl.DEPTH_BUFFER_BIT)
-    this._renderScene(scene)
-    if (target) {
-      const fbo = this.renderer.properties.get(target).__webglFramebuffer
-      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, null)
-    }
-    this.renderer.setRenderTarget(null)
-    this.renderer.resetState()
+    this._withTarget(target, () => {
+      try {
+        if (target) this.ensureMeshDepth(target)
+        this._applyPassViewport(pass)
+        if (pass.clear) this._clearPassColor()
+        gl.depthMask(true)
+        gl.clear(gl.DEPTH_BUFFER_BIT)
+        this._renderScene(scene)
+      } finally {
+        if (target) {
+          const fbo = this.renderer.properties.get(target).__webglFramebuffer
+          gl.bindFramebuffer(gl.FRAMEBUFFER, fbo)
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, null)
+        }
+        this.renderer.resetState()
+      }
+    })
   }
 
   destroy() {

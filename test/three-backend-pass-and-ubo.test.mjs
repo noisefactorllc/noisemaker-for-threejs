@@ -441,3 +441,135 @@ test('packUniformsWithLayout respects structSize and minSize for byte-offset lay
   const view = new DataView(packed.buffer, packed.byteOffset, packed.byteLength)
   assert.equal(view.getFloat32(0, true), 1.25)
 })
+
+function sharedRenderer() {
+  const fixture = makeTrackingRenderer()
+  const { renderer } = fixture
+  const host = new THREE.WebGLCubeRenderTarget(32)
+  let active = [host, 3, 2]
+  renderer.xr = { enabled: true }
+  renderer.getRenderTarget = () => active[0]
+  renderer.getActiveCubeFace = () => active[1]
+  renderer.getActiveMipmapLevel = () => active[2]
+  renderer.setRenderTarget = (target, face = 0, mip = 0) => { active = [target, face, mip] }
+  renderer.resetState = () => { active = [null, 0, 0] }
+  function restored() {
+    assert.equal(active[0], host)
+    assert.deepEqual(active.slice(1), [3, 2])
+    assert.equal(renderer.xr.enabled, true)
+  }
+  return { ...fixture, restored }
+}
+
+test('internal draws preserve the host target, cube face, mip level and XR mode', async () => {
+  const { renderer, gl, restored } = sharedRenderer()
+  const backend = new ThreeBackend(renderer)
+  const state = { globalUniforms: {}, surfaces: {}, writeSurfaces: {} }
+  await backend.init()
+  await backend.compileProgram('p', { fragment: 'void main() {}' })
+  const output = seedTarget(backend, 'out')
+  const media = seedTarget(backend, 'media')
+  media.mediaTopDown = true
+  const pass = { program: 'p', outputs: { color: 'out' } }
+  for (const draw of [
+    () => backend.clearTargetTransparent(output.target),
+    () => backend.beginFrame(state),
+    () => backend.executePass(pass, state),
+    () => backend.executePass({ ...pass, outputs: { a: 'out', b: 'media' } }, state),
+    () => backend.executePass({ ...pass, drawMode: 'points', count: 3 }, state),
+    () => backend.executePass({ ...pass, drawMode: 'triangles', count: 3 }, state),
+    () => backend.present('out'),
+    () => backend.copyTexture('media', 'out'),
+    () => backend.blitToTarget(media.texture, output.target),
+    () => backend.readPixels('out'),
+  ]) {
+    for (const fail of [false, true]) {
+      const xrDuringDraw = []
+      renderer.render = renderer.clear = gl.readPixels = () => {
+        xrDuringDraw.push(renderer.xr.enabled)
+        if (fail) throw new Error('draw failed')
+      }
+      if (fail) assert.throws(draw, /draw failed/)
+      else draw()
+      restored()
+      assert.deepEqual(xrDuringDraw, [false])
+    }
+  }
+})
+
+test('shared texture updates, pass renders and readback return control to the XR host', async () => {
+  const { NoisemakerTexture } = await import('../src/integration/texture.js')
+  const { NoisemakerPass } = await import('../src/integration/pass.js')
+  const { renderer, gl, restored } = sharedRenderer()
+  const texture = new NoisemakerTexture(renderer)
+  const pass = new NoisemakerPass(renderer)
+  const backend = new ThreeBackend(renderer)
+  await backend.init()
+  const output = seedTarget(backend, 'out')
+  backend.presentedTextureId = 'out'
+  for (const fail of [false, true]) {
+    function render() {
+      assert.equal(renderer.xr.enabled, false)
+      renderer.setRenderTarget(output.target)
+      if (fail) throw new Error('draw failed')
+    }
+    texture.pipeline = pass.pipeline = { render, backend }
+    gl.readPixels = render
+    for (const draw of [() => texture.update(), () => pass.render(renderer, output.target), () => texture.readPixels()]) {
+      if (fail) assert.throws(draw, /draw failed/)
+      else draw()
+      restored()
+    }
+  }
+})
+
+for (const failure of [null, 'upload', 'render']) {
+  test(`remap restores the indexed and generic uniform bindings after ${failure || 'success'}`, async () => {
+    const { renderer, gl, restored } = sharedRenderer()
+    const backend = new ThreeBackend(renderer)
+    await backend.init()
+    seedTarget(backend, 'out')
+    await backend.compileProgram('remap', {
+      fragment: 'void main() {}',
+      uniformLayout: { seed: { slot: 0, components: 'x' } },
+    })
+    const global = {}
+    const host = {}
+    let generic = global
+    let indexed = [host, 256, 512]
+    const getParameter = gl.getParameter.bind(gl)
+    gl.UNIFORM_BUFFER_BINDING = 0x8a28
+    gl.UNIFORM_BUFFER_START = 0x8a29
+    gl.UNIFORM_BUFFER_SIZE = 0x8a2a
+    gl.getParameter = (name) => name === gl.UNIFORM_BUFFER_BINDING ? generic : getParameter(name)
+    gl.getIndexedParameter = (name, point) => {
+      assert.equal(point, 0)
+      return indexed[name - gl.UNIFORM_BUFFER_BINDING]
+    }
+    gl.bindBuffer = (_, buffer) => { generic = buffer }
+    gl.bindBufferRange = (_, point, buffer, offset, size) => {
+      assert.equal(point, 0)
+      indexed = [buffer, offset, size]
+      generic = buffer
+    }
+    gl.bindBufferBase = (target, point, buffer) => gl.bindBufferRange(target, point, buffer, 0, 0)
+    gl.bufferSubData = () => { if (failure === 'upload') throw new Error('upload failed') }
+    renderer.render = () => {
+      assert.equal(indexed[0], backend.programs.get('remap').uniformBlocks[0].buffer)
+      if (failure === 'render') throw new Error('render failed')
+    }
+    const draw = () => backend.executePass(
+      { program: 'remap', outputs: { color: 'out' } },
+      { globalUniforms: { seed: 7 }, surfaces: {}, writeSurfaces: {} },
+    )
+    for (const binding of [[host, 256, 512], [host, 0, 0], [null, 0, 0]]) {
+      indexed = binding
+      if (failure) assert.throws(draw, new RegExp(failure + ' failed'))
+      else draw()
+      assert.equal(indexed[0], binding[0])
+      assert.deepEqual(indexed.slice(1), binding.slice(1))
+      assert.equal(generic, global)
+      restored()
+    }
+  })
+}
