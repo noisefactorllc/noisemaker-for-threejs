@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { Texture } from 'three'
 
 globalThis.HTMLElement = globalThis.HTMLElement || class {}
 globalThis.customElements = globalThis.customElements || {
@@ -32,6 +33,7 @@ function makeMockRenderer() {
   const calls = []
   let nextTexId = 100
 
+  const parameters = new Map()
   const gl = {
     TEXTURE_2D: 0x0de1,
     TEXTURE_MIN_FILTER: 0x2801,
@@ -42,7 +44,18 @@ function makeMockRenderer() {
     CLAMP_TO_EDGE: 0x812f,
     RGBA: 0x1908,
     UNSIGNED_BYTE: 0x1401,
+    TEXTURE_BINDING_2D: 0x8069,
     UNPACK_FLIP_Y_WEBGL: 0x9240,
+    UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    UNPACK_ALIGNMENT: 0x0cf5,
+    UNPACK_COLORSPACE_CONVERSION_WEBGL: 0x9243,
+    BROWSER_DEFAULT_WEBGL: 0x9244,
+    NONE: 0,
+    NEAREST: 0x2600,
+    FLOAT: 0x1406,
+    RGBA32F: 0x8814,
+    RGBA16F: 0x881a,
+    getParameter(pname) { return parameters.get(pname) },
     createTexture() {
       const tex = { id: ++nextTexId }
       glTextures.push(tex)
@@ -52,12 +65,14 @@ function makeMockRenderer() {
       deletedTextures.push(tex)
     },
     bindTexture(target, tex) {
+      parameters.set(gl.TEXTURE_BINDING_2D, tex)
       calls.push(['bindTexture', target, tex])
     },
     texParameteri(target, pname, param) {
       calls.push(['texParameteri', target, pname, param])
     },
     pixelStorei(pname, param) {
+      parameters.set(pname, param)
       calls.push(['pixelStorei', pname, param])
     },
     texImage2D(...args) {
@@ -183,3 +198,51 @@ test('ThreeBackend.updateTextureFromSource supports borrowed VideoFrame and vali
   assert.ok(deletedTextures.includes(currentHandle), 'current GL texture was deleted on destroyTexture')
   assert.equal(backend.textures.has('vf-cam'), false)
 })
+
+for (const kind of ['mesh', 'media', 'overlay']) {
+  for (const fail of [false, true]) {
+    test(`raw ${kind} upload isolates host unpack state${fail ? ' on error' : ''}`, () => {
+      const { renderer, gl, calls } = makeMockRenderer()
+      const backend = new ThreeBackend(renderer)
+      const texture = new Texture()
+      const bound = gl.createTexture()
+      gl.bindTexture(gl.TEXTURE_2D, bound)
+      if (kind !== 'mesh') {
+        texture.flipY = kind === 'media'
+        texture.premultiplyAlpha = true
+        texture.unpackAlignment = 1
+      }
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, texture.flipY)
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, texture.premultiplyAlpha)
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, texture.unpackAlignment)
+      gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE)
+      const unpack = () => [
+        gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL),
+        gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL),
+        gl.getParameter(gl.UNPACK_ALIGNMENT),
+        gl.getParameter(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL),
+      ]
+      const before = unpack()
+      const seen = []
+      gl.texImage2D = () => {
+        seen.push(unpack())
+        if (fail) throw new Error('upload failed')
+      }
+      const upload = () => {
+        if (kind === 'mesh') {
+          const data = new Float32Array(16)
+          backend.uploadMeshData('mesh0', data, data, data, 2, 2, 4)
+        } else {
+          backend.updateTextureFromSource(kind === 'media' ? 'imageTex_step_1' : 'overlay', { width: 2, height: 2 })
+        }
+      }
+      if (fail) assert.throws(upload, /upload failed/)
+      else upload()
+      assert.equal(seen.length, kind === 'mesh' && !fail ? 3 : 1)
+      for (const state of seen) assert.deepEqual(state, [kind === 'overlay', false, 4, gl.BROWSER_DEFAULT_WEBGL])
+      assert.deepEqual(unpack(), before)
+      assert.equal(gl.getParameter(gl.TEXTURE_BINDING_2D), bound)
+      assert.ok(!calls.some(([name]) => name === 'resetState'))
+    })
+  }
+}

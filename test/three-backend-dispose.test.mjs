@@ -71,6 +71,7 @@ function makeMockRenderer() {
     deleteTexture(tex) { deletedTextures.push(tex) },
     bindTexture() {},
     texParameteri() {},
+    getParameter() { return null },
     pixelStorei() {},
     texImage2D() {},
     getProgramParameter(_p, pname) { return pname === 0x8a36 ? 1 : 0 },

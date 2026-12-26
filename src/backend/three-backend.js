@@ -36,6 +36,34 @@ out vec4 fragColor;
 void main() { fragColor = texture(tex, v_texCoord); }
 `
 
+// Three.js leaves the last texture's unpack settings active. Restore the
+// host binding and pixel store directly so its renderer cache stays valid.
+function uploadTexture2D(gl, handle, filter, flipY, ...image) {
+  const binding = gl.getParameter(gl.TEXTURE_BINDING_2D)
+  const flip = gl.getParameter(gl.UNPACK_FLIP_Y_WEBGL)
+  const premultiply = gl.getParameter(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL)
+  const alignment = gl.getParameter(gl.UNPACK_ALIGNMENT)
+  const conversion = gl.getParameter(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL)
+  try {
+    gl.bindTexture(gl.TEXTURE_2D, handle)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flipY)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false)
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL)
+    gl.texImage2D(gl.TEXTURE_2D, 0, ...image)
+  } finally {
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flip)
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, premultiply)
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, alignment)
+    gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, conversion)
+    gl.bindTexture(gl.TEXTURE_2D, binding)
+  }
+}
+
 function hexToRgb(hex) {
   let h = hex.slice(1)
   if (h.length === 3 || h.length === 4) {
@@ -1220,18 +1248,7 @@ export class ThreeBackend extends Backend {
       }
       this.textures.set(id, info)
     }
-    gl.bindTexture(gl.TEXTURE_2D, info.externalGL)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, flipY)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false)
-    gl.bindTexture(gl.TEXTURE_2D, null)
-    if (typeof this.renderer?.resetState === 'function') {
-      this.renderer.resetState() // re-sync three's texture-unit cache after our raw binds
-    }
+    uploadTexture2D(gl, info.externalGL, gl.LINEAR, flipY, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source)
     if (this.renderer?.properties?.get) {
       const props = this.renderer.properties.get(info.texture)
       props.__webglTexture = info.externalGL
@@ -1293,14 +1310,7 @@ export class ThreeBackend extends Backend {
       info = { texture: tex, external: true, externalGL: handle, width, height, format: formatName }
       this.textures.set(texId, info)
     }
-    gl.bindTexture(gl.TEXTURE_2D, info.externalGL)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
-    gl.texImage2D(gl.TEXTURE_2D, 0, internalFormat, width, height, 0, gl.RGBA, gl.FLOAT, data)
-    gl.bindTexture(gl.TEXTURE_2D, null)
-    this.renderer.resetState()
+    uploadTexture2D(gl, info.externalGL, gl.NEAREST, false, internalFormat, width, height, 0, gl.RGBA, gl.FLOAT, data)
     const props = this.renderer.properties.get(info.texture)
     props.__webglTexture = info.externalGL
     props.__webglInit = true
