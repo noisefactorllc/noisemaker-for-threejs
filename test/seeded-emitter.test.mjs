@@ -112,3 +112,68 @@ test('a labelled pointsEmit takes its own seed; life inherits it and keeps matri
   const shape = graph => graph.passes.map(pass => `${pass.nodeId}:${pass.effectFunc}:${pass.name}`)
   assert.deepEqual(shape(labelled), shape(plain))
 })
+
+// The owner map is only a claim about who owns the particles; nothing above reads what the graph's
+// consumers actually point at. These checks take the textures the pointsEmit node itself writes as
+// the owner's ground truth, then require life and every pointsRender deposit stage to consume
+// exactly that xyz/vel/rgba — so a wrong consumer input fails even when elementKeys and seeds match.
+const SLOTS = ['xyzTex', 'velTex', 'rgbaTex']
+
+const OWNER = {
+  labelled: { key: AGENT, xyz: `global_xyz_${AGENT}`, vel: `global_vel_${AGENT}`, rgba: `global_rgba_${AGENT}` },
+  plain: { key: 'node_1', xyz: 'global_xyz_node_1', vel: 'global_vel_node_1', rgba: 'global_rgba_node_1' },
+}
+
+// The emitter's own write is the only thing that proves which textures are "its" state.
+const writtenState = (graph, nodeId) => {
+  const init = passOf(graph, nodeId, 'init')
+  assert.ok(init.outputs, `pointsEmit ${nodeId} writes no state textures`)
+  return { xyz: init.outputs.outXYZ, vel: init.outputs.outVel, rgba: init.outputs.outRGBA }
+}
+
+test('life and pointsRender deposit stages consume the textures their pointsEmit owner writes', { skip }, async () => {
+  const graphs = { labelled: await compile(LABELLED), plain: await compile(PLAIN) }
+
+  for (const [kind, graph] of Object.entries(graphs)) {
+    const owner = OWNER[kind]
+    const state = writtenState(graph, 'node_1')
+    assert.deepEqual(state, { xyz: owner.xyz, vel: owner.vel, rgba: owner.rgba },
+      `${kind} pointsEmit owner must be ${owner.key}`)
+
+    const label = `${kind} (${owner.key})`
+
+    // Life's agent pass feeds off the emitter's particles: it must read all three of its textures.
+    const agent = passOf(graph, 'node_2', 'agent')
+    for (const slot of SLOTS) {
+      assert.equal(agent.inputs[slot], state[slot.replace('Tex', '')], `life ${label} ${slot}`)
+    }
+    assert.match(agent.inputs.dataTex, /^global_life_data_chain_\d+$/, `life ${label} keeps its own state`)
+
+    // Every other life pass that declares an agent input reads the same owner, never a rival one.
+    for (const pass of passes(graph, 'node_2', 'life')) {
+      for (const slot of SLOTS) {
+        if (pass.inputs[slot] === undefined) continue
+        assert.equal(pass.inputs[slot], state[slot.replace('Tex', '')], `life ${label} ${pass.name} ${slot}`)
+      }
+    }
+
+    // pointsRender's deposit stages are what paints the particles: same xyz and rgba, no vel.
+    const deposits = graph.passes.filter(pass =>
+      pass.nodeId === 'node_3' && pass.effectFunc === 'pointsRender' && /^deposit_/.test(pass.name))
+    assert.equal(deposits.length, 3, `${label} pointsRender deposit stages`)
+    for (const pass of deposits) {
+      assert.equal(pass.inputs.xyzTex, state.xyz, `deposit ${label} ${pass.name} xyzTex`)
+      assert.equal(pass.inputs.rgbaTex, state.rgba, `deposit ${label} ${pass.name} rgbaTex`)
+      assert.equal(pass.inputs.velTex, undefined, `deposit ${label} ${pass.name} must not read vel`)
+    }
+
+    // Consumers must not silently read the other scope's state.
+    const rival = kind === 'labelled' ? OWNER.plain : OWNER.labelled
+    const consumed = [...passes(graph, 'node_2', 'life'), ...deposits]
+      .flatMap(pass => Object.values(pass.inputs))
+      .filter(tex => typeof tex === 'string')
+    for (const tex of [rival.xyz, rival.vel, rival.rgba]) {
+      assert.ok(!consumed.includes(tex), `${label} consumers must not read ${tex}`)
+    }
+  }
+})
