@@ -33,7 +33,7 @@ async function boot () {
   const core = await import('../export-kit/engine/noisemaker-shaders-core.esm.min.js')
   await bootCore(core)
   const choices = {}
-  for (const [ns, eff] of [['synth3d', 'noise3d'], ['synth', 'solid']]) {
+  for (const [ns, eff] of [['synth3d', 'noise3d'], ['synth', 'solid'], ['render', 'render3d']]) {
     const { default: instance } = await import(`../export-kit/engine/effects/${ns}/${eff}.js`)
     await registerEffectInstance(core, ns, eff, instance, choices)
   }
@@ -44,7 +44,7 @@ async function boot () {
 
 async function compile (chain) {
   const core = await boot()
-  const graph = core.compileGraph(`search synth, synth3d\n${chain}\nrender(o0)`)
+  const graph = core.compileGraph(`search synth, synth3d, render\n${chain}\nrender(o0)`)
   return { graph }
 }
 
@@ -96,4 +96,28 @@ test('the solid step after noise3d retains no volume state', { skip }, async () 
   assert.equal(graph.stepStateKeys['1'].op, 'synth.solid')
   assert.deepEqual(graph.stepStateKeys['1'].state, {}, 'solid carries no volume state')
   assert.deepEqual(graph.stepStateKeys['0'].state.volumeCache, 'node_0_volumeCache')
+})
+
+test('render3d after a solid starter reads its default volume, not the inline noise3d one', { skip }, async () => {
+  const { graph } = await compile('noise3d(volumeSize: x16).solid(color: #00ff00).render3d().write(o0)')
+  assert.equal(graph.renderSurface, 'o0')
+
+  const solid = funcs(graph, 'solid')
+  assert.equal(solid.length, 1)
+  assert.deepEqual(solid[0].inputs, {}, 'solid still breaks the volume chain')
+
+  const render = funcs(graph, 'render3d')
+  assert.equal(render.length, 1)
+  const pass = render[0]
+  assert.equal(pass.nodeId, 'node_2')
+  // solid emitted no volume, so render3d falls back to its own default sampler.
+  assert.equal(pass.inputs.volumeCache, 'inputTex3d')
+  assert.notEqual(pass.inputs.volumeCache, 'node_0_volumeCache')
+  assert.equal(pass.uniforms.volumeSize, 64, 'render3d keeps its default 64 outside the chain')
+
+  // Control: the ordinary chain does inherit the upstream volume and its x16 size.
+  const { graph: direct } = await compile('noise3d(volumeSize: x16).render3d().write(o0)')
+  const directPass = funcs(direct, 'render3d')[0]
+  assert.equal(directPass.inputs.volumeCache, 'node_0_volumeCache')
+  assert.equal(directPass.uniforms.volumeSize, 16, 'volumeSize is inherited from noise3d(x16)')
 })
