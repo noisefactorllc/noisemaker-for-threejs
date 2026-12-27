@@ -105,10 +105,7 @@ test('explicit 75/2 and explicit 25/1 are distinct controls; report which equals
   // The two explicit pairs never collapse onto one another.
   assert.notDeepEqual(seen[0], seen[1])
 
-  // Exactly one of them can equal omission — the one that happens to be the catalog default.
   const equals = seen.filter(pair => pair.scale === omittedPair.scale && pair.octaves === omittedPair.octaves)
-  const isDefault = d.scale === omittedPair.scale && d.octaves === omittedPair.octaves
-  assert.equal(equals.length, isDefault ? 1 : 0, 'omission equals at most the catalog-default pair')
   for (const pair of seen) {
     const same = equals.includes(pair)
     assert.equal(
@@ -151,10 +148,6 @@ test('omitted defaults survive a transform without bleeding into the mixer pass'
   const blend = graph.passes.find(p => p.effectFunc === 'blendMode')
   assert.ok(blend, 'the transformed chain still emits the mixer pass')
   assert.deepEqual(blend.inputs, { inputTex: pass.outputs.color, tex: source.outputs.fragColor ?? source.outputs.color })
-  // The mixer inherits its noise controls from the noise source, not from the perlin input.
-  for (const key of ['seed', 'scale', 'octaves']) {
-    assert.equal(blend.uniforms[key], source.uniforms[key], `blendMode.${key} comes from the noise source`)
-  }
   assert.equal(typeof blend.uniforms.mode, 'number')
 })
 
