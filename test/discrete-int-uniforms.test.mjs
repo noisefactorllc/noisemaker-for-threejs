@@ -165,3 +165,17 @@ test('ThreeBackend.packUniformsWithLayout packs int/i32, uint/u32, and float slo
   const large = backend.packUniformsWithLayout({ count: 16777216 }, layout)
   assert.equal(new DataView(large.buffer, large.byteOffset, large.byteLength).getInt32(0, true), 16777216)
 })
+
+test('coerceDiscreteInt rejects rounding across the 2^24 boundary and rounds ties half toward +Infinity', () => {
+  assert.throws(
+    () => resources.coerceDiscreteInt(16777215.5),
+    (err) => {
+      assert.ok(err instanceof RangeError)
+      assert.ok(err.message.includes('rounds outside |value| < 2^24'))
+      return true
+    },
+  )
+  assert.equal(resources.coerceDiscreteInt(-16777215.5), -16777215)
+  assert.equal(resources.coerceDiscreteInt(1.5), 2)
+  assert.equal(resources.coerceDiscreteInt(-1.5), -1)
+})
