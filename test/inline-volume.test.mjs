@@ -121,3 +121,56 @@ test('render3d after a solid starter reads its default volume, not the inline no
   assert.equal(directPass.inputs.volumeCache, 'node_0_volumeCache')
   assert.equal(directPass.uniforms.volumeSize, 16, 'volumeSize is inherited from noise3d(x16)')
 })
+
+// Positive counterpart to the case above: the skipped solid is not executed, so the volume
+// stays bound and the whole graph is the plain noise3d -> render3d chain.
+test('a skipped solid preserves the volume bound to render3d', { skip }, async () => {
+  const { graph } = await compile('noise3d(volumeSize: x16).solid(_skip: true).render3d().write(o0)')
+  assert.equal(graph.renderSurface, 'o0')
+
+  // The skipped starter emits no pass at all — nothing to execute for solid.
+  assert.deepEqual(funcs(graph, 'solid'), [], 'a skipped solid compiles to no pass')
+  assert.equal(graph.textures.has('node_1_out'), false, 'no screen surface is allocated for the skipped solid')
+  assert.deepEqual(Object.keys(graph.stepStateKeys), ['0', '2'], 'the skipped step leaves no state slot')
+
+  // The volume cache from noise3d is still live and still feeds render3d.
+  const noise = funcs(graph, 'noise3d')
+  assert.equal(noise.length, 1)
+  assert.equal(noise[0].outputs.color, 'node_0_volumeCache')
+  assert.deepEqual(noise[0].uniforms.volumeSize, 16)
+  assert.equal(graph.textures.get('node_0_volumeCache').format, 'rgba16f')
+
+  const render = funcs(graph, 'render3d')
+  assert.equal(render.length, 1)
+  const pass = render[0]
+  assert.equal(pass.nodeId, 'node_2')
+  assert.equal(pass.inputs.volumeCache, 'node_0_volumeCache', 'the inline volume stays bound')
+  assert.equal(pass.uniforms.volumeSize, 16)
+  assert.equal(pass.uniforms.volumeSize_chain_0, 16)
+  assert.equal(pass.inheritsVolumeSize, true)
+
+  // Control: the same chain with the solid pass removed entirely.
+  const { graph: control } = await compile('noise3d(volumeSize: x16).render3d().write(o0)')
+  assert.deepEqual(funcs(control, 'solid'), [])
+  const controlPass = funcs(control, 'render3d')[0]
+  assert.equal(controlPass.nodeId, 'node_1')
+  assert.equal(controlPass.inputs.volumeCache, 'node_0_volumeCache')
+  assert.equal(controlPass.uniforms.volumeSize, 16)
+
+  // Apart from node ids and step numbering the two graphs are the same program sequence.
+  const ids = v => JSON.parse(JSON.stringify(v).replace(/node_\d+/g, 'node_X'))
+  const shape = g => g.passes.map(p => ({
+    func: p.effectFunc,
+    program: (p.program || '').replace(/^node_\d+_/, ''),
+    inputs: ids(p.inputs),
+    outputs: ids(p.outputs),
+    uniforms: p.uniforms,
+  }))
+  assert.deepEqual(shape(graph), shape(control), 'a skipped solid leaves the graph untouched')
+  assert.equal(graph.programs[pass.program].glsl, control.programs[controlPass.program].glsl)
+
+  const blit = graph.passes.at(-1)
+  assert.equal(blit.program, 'blit')
+  assert.deepEqual(blit.inputs, { src: 'node_2_out' })
+  assert.deepEqual(blit.outputs, { color: 'global_o0' })
+})
