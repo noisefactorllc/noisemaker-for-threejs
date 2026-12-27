@@ -1,6 +1,6 @@
-// pragma-edition-probe.mjs — offline 2.x kit-entry check of the `shaders` pragma gate.
+// pragma-edition.test.mjs — offline 2.x kit-entry check of the `shaders` pragma gate.
 //
-//   node parity/pragma-edition-probe.mjs
+//   node --test test/pragma-edition.test.mjs
 //
 // Loads the committed export-kit engine + offline overlay (the exact code a kit host runs),
 // and compiles, in memory only:
