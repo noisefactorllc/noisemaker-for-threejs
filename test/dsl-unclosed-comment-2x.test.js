@@ -152,3 +152,107 @@ test('closed comments stay legal in argument lists, chain tails and after statem
     assert.deepEqual(comments.map(t => t.line), new Array(count).fill(2), src)
   }
 })
+
+test('non-nested /* /* */ closes at the first */ and the tail is lexed normally', () => {
+  // The inner `/*` is comment text: no nesting, no rewind.
+  const tokens = lex('a /* /* */ b')
+  assert.deepEqual(brief('a /* /* */ b'),
+    [['IDENT', 1, 1], ['COMMENT', 1, 3], ['IDENT', 1, 12], ['EOF', 1, 13]])
+  assert.equal(tokens[1].lexeme, '/* /* */')
+  assert.equal(tokens[1].lexeme.length, 8)
+  // A second `*/` after the closer is STAR+SLASH, not a second close.
+  assert.deepEqual(brief('a /* /* */ */ b'),
+    [['IDENT', 1, 1], ['COMMENT', 1, 3], ['STAR', 1, 12], ['SLASH', 1, 13], ['IDENT', 1, 15], ['EOF', 1, 16]])
+  assert.equal(lex('/* /* */').filter(t => t.type === 'COMMENT').length, 1)
+  assert.deepEqual(brief('/* /* */ b').slice(1), [['IDENT', 1, 10], ['EOF', 1, 11]])
+})
+
+test('degenerate comment bodies are one COMMENT token starting at col 1', () => {
+  for (const src of ['/**/', '/* */', '/***/', '/** */']) {
+    const tokens = lex(src)
+    assert.deepEqual(tokens.map(t => t.type), ['COMMENT', 'EOF'], src)
+    assert.equal(tokens[0].lexeme, src, src)
+    assert.deepEqual([tokens[0].line, tokens[0].col], [1, 1], src)
+  }
+})
+
+test('unclosed comment spanning CRLF reports the opener line/column and a span to EOF', () => {
+  for (const [src, line, column] of [
+    ['/* a\r\nb', 1, 1],
+    ['a=1\r\nb /* nope', 2, 3],
+  ]) {
+    const err = lexError(src)
+    assert.ok(err instanceof SyntaxError, JSON.stringify(src))
+    assert.equal(err.diagnostic.code, 'L003', JSON.stringify(src))
+    assert.equal(err.diagnostic.stage, 'lexer', JSON.stringify(src))
+    assert.deepEqual(err.diagnostic.location, { line, column }, JSON.stringify(src))
+    assert.equal(err.diagnostic.span.start, src.indexOf('/*'), JSON.stringify(src))
+    assert.equal(err.diagnostic.span.end, src.length, JSON.stringify(src))
+  }
+})
+
+test('/* */ inside either quote style is literal STRING text and compiles', () => {
+  for (const quote of ["'", '"']) {
+    const src = `search synth\nsolid(${quote}/* */${quote}).write(o0)\nrender(o0)`
+    const tokens = lex(src)
+    assert.equal(tokens.filter(t => t.type === 'COMMENT').length, 0, src)
+    const str = tokens.find(t => t.type === 'STRING')
+    assert.equal(str.lexeme, '/* */', src)
+    assert.deepEqual([str.line, str.col], [2, 7], src)
+    assert.doesNotThrow(() => core.compile(src), src)
+  }
+})
+
+test('a stray */ that lexes is a clean parser diagnostic, never an unhandled TypeError', () => {
+  for (const [src, location] of [
+    ['search synth\n*/ 1\nrender(o0)', { line: 2, column: 1 }],
+    ['search synth\nsolid(0.5).write(o0) */\nrender(o0)', { line: 2, column: 22 }],
+  ]) {
+    assert.equal(lexError(src), null, JSON.stringify(src))
+    let caught = null
+    try { core.compile(src) } catch (err) { caught = err }
+    assert.ok(caught instanceof SyntaxError, JSON.stringify(src))
+    assert.ok(caught.diagnostic, JSON.stringify(src))
+    assert.equal(caught.diagnostic.code, 'P001', JSON.stringify(src))
+    assert.equal(caught.diagnostic.stage, 'parser', JSON.stringify(src))
+    assert.deepEqual(caught.diagnostic.location, location, JSON.stringify(src))
+  }
+})
+
+test('every prefix of a comment-bearing program either lexes or throws L003 alone', () => {
+  const src = 'search synth\nsolid(/*x*/0.5).write(o0) /* y */\nrender(o0)'
+  // Independent scan: a prefix is inside a comment only once both `/*` chars are present
+  // (a prefix ending on the lone `/` has no opener) and the closing `*/` is not yet complete.
+  const spans = []
+  for (let i = 0; i < src.length - 1; i++) {
+    if (src[i] === '/' && src[i + 1] === '*') {
+      const close = src.indexOf('*/', i + 2)
+      spans.push([i, close === -1 ? src.length : close + 2])
+      i = close === -1 ? src.length : close + 1
+    }
+  }
+  const lineCol = (offset) => {
+    const head = src.slice(0, offset)
+    return { line: head.split('\n').length, column: offset - head.lastIndexOf('\n') }
+  }
+  let lexed = 0
+  let unterminated = 0
+  for (let end = 0; end <= src.length; end++) {
+    const openSpans = spans.filter(([start, close]) => start + 2 <= end && end < close)
+    try {
+      lex(src.slice(0, end))
+      lexed++
+      assert.equal(openSpans.length, 0, `prefix ${end} lexed inside a comment`)
+    } catch (err) {
+      unterminated++
+      assert.ok(err instanceof SyntaxError, `prefix ${end}: ${err && err.constructor.name}`)
+      assert.equal(err.diagnostic.code, 'L003', `prefix ${end}`)
+      assert.equal(openSpans.length, 1, `prefix ${end}`)
+      assert.deepEqual(err.diagnostic.location, lineCol(openSpans[0][0]), `prefix ${end}`)
+    }
+  }
+  assert.equal(lexed + unterminated, src.length + 1)
+  // An opener at [start, close) leaves exactly close-start-2 prefixes unterminated.
+  assert.equal(unterminated, spans.reduce((n, [start, close]) => n + (close - start - 2), 0))
+  assert.ok(unterminated > 0)
+})
