@@ -17,6 +17,7 @@
 import { withRendererState } from '../backend/three-backend.js'
 import { compileDsl } from '../engine-browser.js'
 import { createThreePipeline } from '../runtime/create-three-pipeline.js'
+import { sanitizeSize } from '../runtime/sanitize-size.js'
 
 // Implements three's Pass interface by duck-typing (EffectComposer reads
 // enabled/needsSwap/clear/renderToScreen and calls setSize/render/dispose — it never
@@ -31,6 +32,11 @@ export class NoisemakerPass {
     this.renderToScreen = false
     this.width = opts.width ?? 256
     this.height = opts.height ?? 256
+    // EffectComposer measures its renderer, which is 0x0 or NaN while hidden; a pass
+    // built at that size would allocate a zero/NaN pipeline surface.
+    const size = sanitizeSize(this.width, this.height)
+    this.width = size.width
+    this.height = size.height
     // Seconds for normalized time to advance 0->1 (animated programs). EffectComposer
     // hands each pass deltaTime; we accumulate it. Set `.time` to drive it manually.
     this.loopDuration = opts.loopDuration ?? 4
@@ -124,9 +130,13 @@ export class NoisemakerPass {
   }
 
   setSize(width, height) {
-    this.width = width
-    this.height = height
-    if (this.pipeline) this.pipeline.resize(width, height)
+    // EffectComposer forwards the renderer size, which is 0x0 while hidden and can be
+    // NaN/negative mid-layout. Keep the last valid size so a collapsed composer never
+    // resizes the pipeline to zero (NaN uniforms, divide-by-zero aspect, GL errors).
+    const size = sanitizeSize(width, height, { width: this.width, height: this.height })
+    this.width = size.width
+    this.height = size.height
+    if (this.pipeline) this.pipeline.resize(size.width, size.height)
   }
 
   render(renderer, writeBuffer, readBuffer, deltaTime = 0 /* maskActive */) {

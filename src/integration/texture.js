@@ -11,12 +11,16 @@ import * as THREE from 'three'
 import { withRendererState } from '../backend/three-backend.js'
 import { compileDsl } from '../engine-browser.js'
 import { createThreePipeline } from '../runtime/create-three-pipeline.js'
+import { sanitizeSize } from '../runtime/sanitize-size.js'
 
 export class NoisemakerTexture {
   constructor(renderer, opts = {}) {
     this.renderer = renderer
-    this.width = opts.width ?? 256
-    this.height = opts.height ?? 256
+    // An explicit 0x0 target would read back an empty buffer and a NaN/negative
+    // size would poison the pipeline extent; clamp to a usable default instead.
+    const size = sanitizeSize(opts.width ?? 256, opts.height ?? 256)
+    this.width = size.width
+    this.height = size.height
     this.pipeline = null
     this._lifecycleGeneration = 0
     this._legacyShadersOrigin = opts.legacyShadersOrigin ?? null

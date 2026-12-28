@@ -23,6 +23,7 @@ import {
   DEFAULT_VERTEX_SHADER,
 } from './three-resources.js'
 import { ThreeFrameExportAdapter } from './three-frame-export.js'
+import { sanitizeDimension } from '../runtime/sanitize-size.js'
 
 // Parity + integration require pure-linear pixels everywhere: no sRGB decode on
 // textures, no encode on output. Disabling ColorManagement globally is the simplest
@@ -428,8 +429,11 @@ export class ThreeBackend extends Backend {
   // --- texture management ---
   createTexture(id, spec) {
     if (this.textures.has(id)) this.destroyTexture(id)
-    const width = spec.width | 0
-    const height = spec.height | 0
+    // Pipeline sizes come from uniforms/canvas measurements; a 0 or non-finite value
+    // would build a 0x0 (or NaN) render target and log2(NaN) mip levels. Allocate 1x1
+    // instead of throwing so the frame still runs.
+    const width = sanitizeDimension(spec.width | 0)
+    const height = sanitizeDimension(spec.height | 0)
     const mipLevels = spec.mipmaps === true ? 1 + Math.floor(Math.log2(Math.max(1, width, height))) : 1
     const rt = new THREE.WebGLRenderTarget(width, height, {
       type: formatToType(spec.format),
@@ -1272,8 +1276,8 @@ export class ThreeBackend extends Backend {
     const existing = this.textures.get(id)
     if (existing && !existing.external) this.destroyTexture(id) // replace an owned RT
     else if (existing?.externalGL) this._releaseUpload(existing)
-    const w = width ?? texture?.image?.width ?? this.width ?? 0
-    const h = height ?? texture?.image?.height ?? this.height ?? 0
+    const w = sanitizeDimension(width ?? texture?.image?.width ?? this.width ?? 0)
+    const h = sanitizeDimension(height ?? texture?.image?.height ?? this.height ?? 0)
     const mediaTopDown = MEDIA_INPUT_ID.test(id)
     // Keep the top-down copy across rebinds (NoisemakerPass rebinds every frame; the copy
     // resizes itself); release it when the id stops being media's.

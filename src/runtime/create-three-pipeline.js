@@ -8,13 +8,17 @@
  */
 import { Pipeline } from '../engine-browser.js'
 import { ThreeBackend } from '../backend/three-backend.js'
+import { sanitizeSize } from './sanitize-size.js'
 
 export async function createThreePipeline(graph, { renderer, width = 800, height = 600, presentToScreen = true }) {
   const backend = new ThreeBackend(renderer, { presentToScreen })
+  // A 0x0 or non-finite canvas size would allocate zero/NaN render targets and
+  // divide by zero for the aspect uniforms; init at a safe size instead.
+  const size = sanitizeSize(width, height)
   let pipeline = null
   try {
     pipeline = new Pipeline(graph, backend)
-    await pipeline.init(width, height)
+    await pipeline.init(size.width, size.height)
     return pipeline
   } catch (error) {
     try {

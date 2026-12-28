@@ -17,6 +17,7 @@
 import * as THREE from 'three'
 import { compileDsl, registerPortableEffectInstance } from '../engine-browser.js'
 import { createThreePipeline } from '../runtime/create-three-pipeline.js'
+import { sanitizeSize } from '../runtime/sanitize-size.js'
 
 // How long a lost WebGL context waits for the browser's restore event before
 // the renderer moves to a fresh canvas. A browser that restores does so well
@@ -30,8 +31,11 @@ const CONTEXT_RECOVERY_LIMIT_MS = 120000
 export class NoisemakerCanvas {
   constructor(canvas, opts = {}) {
     this.canvas = canvas
-    this.width = opts.width ?? canvas.width ?? 256
-    this.height = opts.height ?? canvas.height ?? 256
+    // A detached canvas reports width/height 0, and a hidden one can report NaN;
+    // seeding the renderer with 0x0 makes every later aspect uniform divide by zero.
+    const size = sanitizeSize(opts.width ?? canvas.width ?? 256, opts.height ?? canvas.height ?? 256)
+    this.width = size.width
+    this.height = size.height
     this.renderer = this._createRenderer(canvas)
     this.pipeline = null
     this._currentDsl = null
