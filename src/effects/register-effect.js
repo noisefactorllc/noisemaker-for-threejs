@@ -17,6 +17,9 @@ const RADIUS_PX_KEYS = new Set(['px', 'renderScale'])
 const RADIUS_PARAM_KEYS = new Set(['param', 'scale', 'add', 'min', 'max', 'abs', 'renderScale'])
 const RADIUS_COMBINE_KEYS = new Set(['max', 'sum', 'prod'])
 
+// Object.prototype member names that cannot be safely used as keys of an ordinary object.
+const PROTO_KEY_NAMES = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty'])
+
 const PIPELINE_INPUTS = [
   'inputTex', 'inputTex3d', 'inputGeo',
   'inputXyz', 'inputVel', 'inputRgba',
@@ -130,18 +133,28 @@ function validateFallbackTilingAndLoop (definition, fail) {
 }
 
 function buildOpArgs (core, ns, func, globals, allChoices) {
-  return Object.entries(globals || {}).map(([key, spec]) => {
+  // Object.prototype member names must never be stored in the engine's object trees: writing
+  // `tree['__proto__'] = {}` reparents instead of adding a key (and then `Object.prototype[nm]`
+  // gets the choice), and `tree['constructor']` reads the inherited function instead of an
+  // absent entry. A globals entry named after one is therefore dropped rather than leaking as a
+  // bindable parameter, and every collected store is null-prototype so nesting cannot escape.
+  const ownStore = (obj, key) => {
+    if (!Object.hasOwn(obj, key) || !isRecordValue(obj[key])) obj[key] = Object.create(null)
+    return obj[key]
+  }
+  return Object.entries(globals || {}).flatMap(([key, spec]) => {
+    if (PROTO_KEY_NAMES.has(key)) return []
     let enumPath = spec.enum || spec.enumPath
     if (spec.choices && !enumPath) {
       enumPath = `${ns}.${func}.${key}`
-      allChoices[ns] = allChoices[ns] || {}
-      allChoices[ns][func] = allChoices[ns][func] || {}
-      allChoices[ns][func][key] = allChoices[ns][func][key] || {}
+      allChoices[ns] = isRecordValue(allChoices[ns]) ? allChoices[ns] : Object.create(null)
+      const keyChoices = ownStore(ownStore(allChoices[ns], func), key)
       for (const [nm, val] of Object.entries(spec.choices)) {
+        if (PROTO_KEY_NAMES.has(nm)) continue
         if (typeof nm === 'string' && nm.endsWith(':')) continue
-        allChoices[ns][func][key][nm] = { type: 'Number', value: val }
+        keyChoices[nm] = { type: 'Number', value: val }
         const san = core.sanitizeEnumName ? core.sanitizeEnumName(nm) : nm
-        if (san && san !== nm) allChoices[ns][func][key][san] = { type: 'Number', value: val }
+        if (san && san !== nm) keyChoices[san] = { type: 'Number', value: val }
       }
     }
     const arg = {
