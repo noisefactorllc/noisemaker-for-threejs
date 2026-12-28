@@ -78,10 +78,12 @@ void main() {
  * is not on line 1. The `m` flag matches it at the start of any line; `.replace`
  * without `g` removes only the first (real) directive. Leaving the preceding
  * comment in place is harmless — comments are inert after three's prepend.
+ *
+ * Implemented in ./shader-source.js so the line-ending handling (CRLF, CR, LF) is
+ * testable without three.js and shared with stripShaderComments.
  */
-export function stripVersion(src) {
-  return src.replace(/^[ \t]*#version[^\n]*\r?\n/m, '')
-}
+import { stripShaderComments } from './shader-source.js'
+export { stripVersion, stripShaderComments } from './shader-source.js'
 
 // Component count per GLSL scalar/vector type — for coercing array uniform values to
 // the exact length the uniform expects (see parseUniformSizes).
@@ -162,13 +164,16 @@ export function canonicalizeFloat(value) {
  * vec3 buffer. We coerce array values to this declared length to match (see fitVec).
  *
  * Skips samplers (not in the map), array uniforms (`vec3 k[9]` — legitimately multi-),
- * and UBO block members (matched only at file scope by the leading `uniform`).
+ * and UBO block members (matched only at file scope by the leading `uniform`). Comments
+ * are stripped first so a commented-out `// uniform vec4 ghost;` is never reported, for
+ * LF, CRLF, and bare-CR sources alike.
  */
 export function parseUniformSizes(source) {
   const sizes = {}
   const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\]]*\])\s*)?;/g
+  const body = stripShaderComments(source)
   let m
-  while ((m = re.exec(source))) {
+  while ((m = re.exec(body))) {
     const [, type, name, isArray] = m
     if (isArray) continue
     const c = GLSL_UNIFORM_COMPONENTS[type]
@@ -179,13 +184,14 @@ export function parseUniformSizes(source) {
 
 /**
  * Parse `uniform <type> <name>;` declarations from GLSL source into {name: glslType}.
- * Skips samplers and array uniforms, matching parseUniformSizes.
+ * Skips samplers and array uniforms, matching parseUniformSizes (comments stripped first).
  */
 export function parseUniformTypes(source) {
   const types = {}
   const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\]]*\])\s*)?;/g
+  const body = stripShaderComments(source)
   let m
-  while ((m = re.exec(source))) {
+  while ((m = re.exec(body))) {
     const [, type, name, isArray] = m
     if (isArray) continue
     if (GLSL_UNIFORM_COMPONENTS[type]) types[name] = type
