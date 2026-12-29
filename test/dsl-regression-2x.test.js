@@ -1,5 +1,6 @@
 // Offline Node regression tests for the Three.js 2.x DSL diagnostics covering
-// undefined surface reads and duplicate output write targets.
+// undefined surface reads, duplicate output write targets, and leading UTF-8 BOM
+// (U+FEFF) handling in DSL source and JSON manifests.
 //
 // Pure Node, no network and no node_modules: the tests load the vendored core
 // bundle (export-kit/engine, committed) plus three effect modules, exactly as
@@ -231,4 +232,102 @@ test('the pragma fallback stripper separates tokens and keeps a comment before ;
       extractShadersPragma('search synth\n/*a\nb*/\nshaders 1\nnoise().write(o0)'), '1',
       `${specifier}: multi-line comment keeps its line breaks`)
   }
+})
+
+// --- leading UTF-8 BOM (U+FEFF) ------------------------------------------------
+// Both the core lexer and JSON.parse reject a leading BOM, so a DSL program or
+// manifest saved by a BOM-emitting editor must be normalized by the adapter
+// before either sees it.
+
+const BOM = '\uFEFF'
+const BOM_SITES = ['../src/runtime/shaders-pragma.js', '../export-kit/overlay/shaders-pragma.js']
+const bomBody = 'search filter, synth\nnoise().blur(2).write(o0)\nrender(o0)'
+const shapeOf = (g) => g.passes.map(p => [p.id, p.inputs, p.outputs])
+
+test('the core rejects a leading BOM, so the adapter has to remove it', async () => {
+  const core = await boot()
+  assert.throws(() => core.compileGraph(`${BOM}${bomBody}`), /Unexpected character/, 'raw core lexer rejects U+FEFF')
+  assert.throws(() => JSON.parse(`${BOM}{"synth/noise":{"func":"noise"}}`), SyntaxError, 'JSON.parse rejects U+FEFF')
+})
+
+test('stripBom removes exactly one leading U+FEFF from both runtime copies', async () => {
+  for (const specifier of BOM_SITES) {
+    const { stripBom } = await import(specifier)
+    assert.equal(typeof stripBom, 'function', `${specifier}: stripBom is exported`)
+    assert.equal(stripBom(`${BOM}search synth`), 'search synth', `${specifier}: leading BOM`)
+    assert.equal(stripBom(`${BOM}${BOM}x`), `${BOM}x`, `${specifier}: only the first BOM goes`)
+    assert.equal(stripBom('search synth'), 'search synth', `${specifier}: BOM-free text untouched`)
+    assert.equal(stripBom(`a${BOM}b`), `a${BOM}b`, `${specifier}: an inner BOM is not a prefix`)
+    assert.equal(stripBom(''), '', `${specifier}: empty text`)
+    assert.equal(stripBom(null), null, `${specifier}: non-strings pass through`)
+  }
+})
+
+test('a BOM-prefixed program yields the SEARCH keyword on line 1 col 1, not a bad token', async () => {
+  const core = await boot()
+  const { stripBom } = await import(BOM_SITES[0])
+  const tokens = core.lex(stripBom(`${BOM}${bomBody}`))
+  const clean = core.lex(bomBody)
+  const first = (tokens.tokens ?? tokens)[0]
+  const cleanFirst = (clean.tokens ?? clean)[0]
+  assert.equal(first.type, 'SEARCH', 'first token is the SEARCH keyword')
+  assert.equal(first.lexeme, 'search', 'and it reads `search`')
+  assert.equal(first.line, 1)
+  assert.equal(first.col, 1, 'column 1, unchanged by the strip')
+  assert.deepEqual(first, cleanFirst, 'identical first token with and without the BOM')
+})
+
+test('compileDslForHost compiles a BOM-prefixed program exactly like the clean one', async () => {
+  const core = await boot()
+  for (const specifier of BOM_SITES) {
+    const { compileDslForHost } = await import(specifier)
+    const clean = await compileDslForHost(core, bomBody)
+    const bommed = await compileDslForHost(core, `${BOM}${bomBody}`)
+    assert.deepEqual(bommed.diagnostics ?? [], [], `${specifier}: the BOM adds no diagnostic`)
+    assert.deepEqual(shapeOf(bommed), shapeOf(clean), `${specifier}: same pass topology`)
+    assert.deepEqual(shapeOf(bommed), shapeOf(core.compileGraph(bomBody)), `${specifier}: same as the raw core`)
+  }
+})
+
+test('BOM + CRLF compiles, and a mid-program BOM is still rejected', async () => {
+  const core = await boot()
+  const { compileDslForHost, stripBom } = await import(BOM_SITES[0])
+  const crlf = `${BOM}search filter, synth\r\nnoise().blur(2).write(o0)\r\nrender(o0)`
+  const g = await compileDslForHost(core, crlf)
+  assert.deepEqual(g.diagnostics ?? [], [], 'a BOM+CRLF program compiles')
+  assert.deepEqual(shapeOf(g), shapeOf(core.compileGraph(bomBody)), 'same graph as the clean program')
+  const inner = `search synth\nnoise()${BOM}.blur(2).write(o0)\nrender(o0)`
+  assert.equal(stripBom(inner), inner, 'stripBom leaves an inner BOM alone')
+  assert.throws(() => core.compileGraph(inner), /Unexpected character/, 'the inner BOM is still a hard error')
+})
+
+test('the shaders pragma scan sees through a leading BOM', async () => {
+  const core = await boot()
+  const pragma = `${BOM}search filter, synth\nshaders 1\nnoise().write(o0)\nrender(o0)`
+  for (const specifier of BOM_SITES) {
+    const { extractShadersPragma } = await import(specifier)
+    assert.equal(extractShadersPragma(pragma, core), '1', `${specifier}: via core`)
+    assert.equal(extractShadersPragma(pragma), '1', `${specifier}: local fallback, no core`)
+    assert.equal(extractShadersPragma(`${BOM}search filter, synth\nnoise().write(o0)`), null,
+      `${specifier}: a program without a pragma still returns null`)
+  }
+})
+
+test('a BOM-prefixed manifest parses and the effect-intake scan never sees the BOM', async () => {
+  const core = await boot()
+  const { compileDslForHost, stripBom } = await import(BOM_SITES[0])
+  const manifest = { 'synth/noise': { func: 'noise' }, 'filter/blur': { func: 'blur' } }
+  const parsed = JSON.parse(stripBom(`${BOM}${JSON.stringify(manifest)}`))
+  assert.deepEqual(Object.keys(parsed), ['synth/noise', 'filter/blur'], 'BOM manifest keeps its keys')
+
+  const seen = []
+  const g = await compileDslForHost(core, `${BOM}${bomBody}`, {
+    loadEffectsForDsl: async (dsl) => { seen.push(dsl) },
+  })
+  assert.equal(seen.length, 1, 'the loader runs once')
+  assert.equal(seen[0].charCodeAt(0), 's'.charCodeAt(0), 'the loader never sees the BOM')
+  assert.deepEqual(
+    core.extractEffectNamesFromDsl(seen[0], parsed).map(e => e.effectId).sort(),
+    ['filter/blur', 'synth/noise'], 'both referenced effects are still found')
+  assert.deepEqual(shapeOf(g), shapeOf(core.compileGraph(bomBody)), 'and the program still compiles')
 })

@@ -11,6 +11,19 @@
 export const SHADERS_PRAGMA_PATTERN = /^1(?:\.(?:0|[1-9][0-9]*)){0,2}$/
 export const DEFAULT_SHADERS_CDN_ORIGIN = 'https://shaders.noisedeck.app'
 
+/**
+ * Strip a leading UTF-8 BOM (U+FEFF) from source text.
+ *
+ * Editors on Windows and several text/JSON dumpers emit the BOM before the
+ * first character. The DSL lexer and JSON.parse both reject it (`Unexpected
+ * character '\uFEFF' at line 1 col 1`), so a program saved with a BOM would
+ * fail before its first real token is read. Only the leading BOM is removed —
+ * a U+FEFF anywhere else is still handled (and rejected) as before.
+ */
+export function stripBom (text) {
+  return typeof text === 'string' && text.charCodeAt(0) === 0xFEFF ? text.slice(1) : text
+}
+
 export function parseShadersPragma(version) {
   if (typeof version !== 'string' || !SHADERS_PRAGMA_PATTERN.test(version)) {
     throw new Error(`Invalid shaders pragma version '${version}': expected 1, 1.0, or 1.0.353`)
@@ -69,10 +82,13 @@ function stripComments (dsl) {
  * `core.extractShadersPragma` when the vendored core provides it.
  */
 export function extractShadersPragma(dsl, core = null) {
-  if (typeof core?.extractShadersPragma === 'function') {
-    return core.extractShadersPragma(dsl)
-  }
   if (typeof dsl !== 'string') return null
+  // A leading UTF-8 BOM would hide the `search`/`shaders` directives from every
+  // line-anchored check below; the core extractor rejects it outright.
+  const source = stripBom(dsl)
+  if (typeof core?.extractShadersPragma === 'function') {
+    return core.extractShadersPragma(source)
+  }
   // Split on CRLF, lone CR, or LF: `shaders` pragma programs authored on classic Mac
   // line endings (or produced by tools that emit bare `\r`) must still be recognized,
   // otherwise the whole document is one "line" and the pragma is missed.
@@ -316,10 +332,14 @@ export async function compileDslForHost(core, dsl, {
   legacyShadersProvider = null,
   legacyEditions = null,
 } = {}) {
-  const pragmaVersion = extractShadersPragma(dsl, core)
+  // The core lexer/JSON intake rejects a leading U+FEFF (`Unexpected character
+  // '\uFEFF' at line 1 col 1`), so normalize once here: every compile path —
+  // 2.x direct, 1.x pragma, and the effect-intake scan — sees BOM-free text.
+  const source = stripBom(dsl)
+  const pragmaVersion = extractShadersPragma(source, core)
   if (!pragmaVersion) {
-    if (loadEffectsForDsl) await loadEffectsForDsl(dsl)
-    return core.compileGraph(dsl)
+    if (loadEffectsForDsl) await loadEffectsForDsl(source)
+    return core.compileGraph(source)
   }
 
   if (typeof core?.createLegacyEdition !== 'function' ||
@@ -333,7 +353,7 @@ export async function compileDslForHost(core, dsl, {
     legacyShadersProvider,
     legacyEditions,
   })
-  const graph = core.withLegacyEdition(edition, () => core.compileGraph(dsl))
+  const graph = core.withLegacyEdition(edition, () => core.compileGraph(source))
   if (graph && typeof graph === 'object' && !graph.shaders) {
     graph.shaders = pragmaVersion
   }

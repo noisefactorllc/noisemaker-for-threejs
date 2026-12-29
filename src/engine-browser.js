@@ -10,7 +10,7 @@
 // resolve to the same URL, so the effect registry is shared.
 import * as core from '../vendor/noisemaker/noisemaker-shaders-core.esm.js'
 import { bootCore, registerEffectInstance, finalizeEnums, registerPortableEffect } from './effects/register-effect.js'
-import { compileDslForHost } from './runtime/shaders-pragma.js'
+import { compileDslForHost, stripBom } from './runtime/shaders-pragma.js'
 
 export const {
   Backend,
@@ -41,7 +41,10 @@ async function getManifest () {
     // A missing or failed manifest would otherwise degrade to empty effect
     // coverage with no visible cause (every loadEffects call becomes a no-op).
     if (!res.ok) throw new Error(`effects manifest fetch failed: ${res.status} ${url}`)
-    _manifest = await res.json()
+    // JSON.parse rejects a leading U+FEFF, which manifests exported by
+    // BOM-emitting tools carry; strip it before parsing rather than letting
+    // the whole effect registry silently empty out.
+    _manifest = JSON.parse(stripBom(await res.text()))
   }
   return _manifest
 }
