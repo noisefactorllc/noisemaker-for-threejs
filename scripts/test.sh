@@ -62,7 +62,7 @@ if [ -n "${NM_CHANGED_FILES:-}" ]; then
       test/*) selected="$selected $changed" ;;
       *)
         base="$(basename "$changed")"
-        for t in test/*.test.mjs; do
+        for t in test/*.test.mjs test/*.test.js; do
           grep -qF -- "$base" "$t" && selected="$selected $t"
         done
         ;;
@@ -79,4 +79,4 @@ EOF
   exec env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node --test --test-concurrency=1 $selected
 fi
 
-exec env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node --test --test-concurrency=1 test/*.test.mjs
+exec env PLAYWRIGHT_BROWSERS_PATH="$BROWSERS" node --test --test-concurrency=1 test/*.test.mjs test/*.test.js

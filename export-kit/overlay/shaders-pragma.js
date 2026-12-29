@@ -16,6 +16,50 @@ export function parseShadersPragma(version) {
   return { version, precision, pathSegment: `/${version}/` }
 }
 
+/**
+ * Replace `//` and `/*...*\/` comments with a single space each, left to right.
+ *
+ * A comment is a token separator, so it must not be deleted: `shaders/*c*\/1`
+ * has to read as `shaders 1`, never `shaders1`. Line breaks inside a block
+ * comment are preserved so a multi-line comment cannot join two directive
+ * lines. Quoted strings are copied verbatim so `"http://x"` is not a comment.
+ */
+function stripComments (dsl) {
+  let out = ''
+  for (let i = 0; i < dsl.length; i++) {
+    const ch = dsl[i]
+    if (ch === '"' || ch === "'" || ch === '`') {
+      out += ch
+      for (i++; i < dsl.length; i++) {
+        const c = dsl[i]
+        if (c === '\\' && i + 1 < dsl.length) {
+          out += c + dsl[i + 1]
+          i++
+          continue
+        }
+        out += c
+        if (c === ch) break
+      }
+      continue
+    }
+    if (ch === '/' && dsl[i + 1] === '/') {
+      while (i < dsl.length && dsl[i] !== '\n' && dsl[i] !== '\r') i++
+      if (i < dsl.length) out += dsl[i]
+      continue
+    }
+    if (ch === '/' && dsl[i + 1] === '*') {
+      for (i += 2; i < dsl.length && !(dsl[i] === '*' && dsl[i + 1] === '/'); i++) {
+        if (dsl[i] === '\n' || dsl[i] === '\r') out += dsl[i]
+      }
+      i++
+      out += ' '
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
 export function extractShadersPragma(dsl, core = null) {
   if (typeof core?.extractShadersPragma === 'function') {
     return core.extractShadersPragma(dsl)
@@ -24,7 +68,7 @@ export function extractShadersPragma(dsl, core = null) {
   // Split on CRLF, lone CR, or LF: `shaders` pragma programs authored on classic Mac
   // line endings (or produced by tools that emit bare `\r`) must still be recognized,
   // otherwise the whole document is one "line" and the pragma is missed.
-  const lines = dsl.replace(/\/\*[\s\S]*?\*\//g, '').split(/\r\n|\r|\n/)
+  const lines = stripComments(dsl).split(/\r\n|\r|\n/)
   let sawSearch = false
   for (const rawLine of lines) {
     const line = rawLine.replace(/\/\/.*$/, '').trim()
@@ -38,7 +82,9 @@ export function extractShadersPragma(dsl, core = null) {
     }
     if (/^(?:seed|gamut|camera|migration)\b/.test(line)) continue
     if (/^shaders\b/.test(line)) {
-      const m = /^shaders\s+(\S+?);*$/.exec(line)
+      // A stripped block comment leaves a space, so `shaders 1/*c*/;` arrives as
+      // `shaders 1 ;`: allow whitespace between the version and the semicolon.
+      const m = /^shaders\s+(\S+?)\s*;*$/.exec(line)
       return m && SHADERS_PRAGMA_PATTERN.test(m[1]) ? m[1] : null
     }
     return null
