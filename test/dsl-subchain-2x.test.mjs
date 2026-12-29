@@ -157,3 +157,22 @@ test('unclosed argument list and body report P002 and a positioned P006', () => 
     "Expected '.' before chain element in subchain body at line 4 col 1")
   subchainFails('noise().subchain { .blur() }.write(o0)\n', 'P001', "Expect '(' after subchain at line 3 col 18")
 })
+
+test('a trailing comma after a positional subchain name is P002 at the comma', () => {
+  // Only the keyword path consumes a separating comma; the positional string path
+  // does not, so the trailing comma the keyword form tolerates is rejected here.
+  const src = 'noise().subchain("a",) { .blur() }.write(o0)\n'
+  const full = HEAD + src
+  const i = full.indexOf(',)') // the comma token itself
+  const before = full.slice(0, i)
+  const [line, column] = [before.split('\n').length, i - before.lastIndexOf('\n')]
+  assert.throws(() => core.parse(core.lex(full)), err => {
+    assert.equal(err.diagnostic?.code, 'P002')
+    assert.deepEqual(err.diagnostic?.location, { line, column })
+    assert.equal(err.message, `Expect ')' after subchain arguments at line ${line} col ${column}`)
+    return true
+  })
+  // Positive controls: the same call without the comma, and the keyword form with it.
+  assert.equal(subchainNode('noise().subchain("a") { .blur() }.write(o0)\n').name, 'a')
+  assert.equal(subchainNode('noise().subchain(name: "a",) { .blur() }.write(o0)\n').name, 'a')
+})
