@@ -176,3 +176,37 @@ test('a trailing comma after a positional subchain name is P002 at the comma', (
   assert.equal(subchainNode('noise().subchain("a") { .blur() }.write(o0)\n').name, 'a')
   assert.equal(subchainNode('noise().subchain(name: "a",) { .blur() }.write(o0)\n').name, 'a')
 })
+
+test('a keyword-list EOF after a trailing comment reports P002 at the comment token', () => {
+  // The keyword path stops after the last value and then wants ')'. Whatever
+  // terminates the list is blamed: bare EOF points one past the last character,
+  // while an appended comment moves the column to its own first character.
+  const base = 'noise().subchain(name: "a", id: "b"'
+  const locationOf = (src, marker) => {
+    const full = HEAD + src
+    const i = marker === null ? full.length : full.indexOf(marker) // EOF sits at the end
+    const before = full.slice(0, i)
+    return [before.split('\n').length, i - before.lastIndexOf('\n')]
+  }
+  for (const [src, marker] of [
+    [base, null],
+    [base + ' // tail) { .blur() }.write(o1)', '// tail'],
+    [base + ' /*x*/ // tail', '/*x*/'],
+    [base + ' /*x*/', '/*x*/'],
+  ]) {
+    const full = HEAD + src
+    const [line, column] = locationOf(src, marker)
+    assert.throws(() => core.parse(core.lex(full)), err => {
+      assert.equal(err.diagnostic?.code, 'P002')
+      assert.deepEqual(err.diagnostic?.location, { line, column })
+      assert.equal(err.message, `Expect ')' after subchain arguments at line ${line} col ${column}`)
+      return true
+    })
+  }
+  // The discriminator: EOF and the comment do not share a column, so the comment
+  // token is blamed rather than the end of input.
+  assert.notEqual(locationOf(base, null)[1], locationOf(base + ' /*x*/', '/*x*/')[1])
+  // Positive control: closing the list with no comment in between stays valid.
+  const ok = subchainNode('noise().subchain(name: "a", id: "b") { .blur() }.write(o1)')
+  assert.deepEqual([ok.name, ok.id], ['a', 'b'])
+})
