@@ -70,7 +70,11 @@ function validateSamplingRadius (spec, globals, fail, basePath = 'samplingRadius
       if (!RADIUS_PARAM_KEYS.has(k)) fail(`${basePath}.${k} is not a recognized parameter-radius field`)
     }
     if (typeof spec.param !== 'string' || !spec.param) fail(`${basePath}.param must be a non-empty parameter name`)
-    if (isRecordValue(globals) && !Object.hasOwn(globals, spec.param)) {
+    // A definition that omits `globals` declares no parameters, so a param-named radius has
+    // nothing to bind to — the same fail-closed answer as `globals: {}`, where the name is
+    // simply absent. Skipping the check when `globals` is undefined let an undeclared
+    // parameter name through the two spellings of the same definition.
+    if (!isRecordValue(globals) || !Object.hasOwn(globals, spec.param)) {
       fail(`${basePath}.param names '${spec.param}', which is not declared in globals`)
     }
     for (const numKey of ['scale', 'add', 'min', 'max']) {
@@ -394,6 +398,12 @@ export async function registerPortableEffect (core, definition) {
       if (core.registerOp) core.registerOp(`user.${func}`, { name: func, args })
       choices = Object.keys(allChoices).length ? allChoices : null
     }
+    // Starter flagging and enum merging are part of the same registration: if either fails the
+    // name must not stay claimed, or the duplicate guard blocks every retry with a stale
+    // half-registered effect. They stay inside this block so the rollback below covers them,
+    // and enum merging runs first so no starter name outlives a failed merge.
+    if (choices && core.mergeIntoEnums) await core.mergeIntoEnums(choices)
+    if (instance.starter && core.registerStarterOps) core.registerStarterOps([`user.${func}`])
   } catch (error) {
     // A registrar failure after the aliases landed would leave a half-registered effect whose
     // duplicate-name guard then blocks every retry; roll the user.* aliases back and rethrow.
@@ -409,7 +419,5 @@ export async function registerPortableEffect (core, definition) {
       core.registerEffect(func, previousBare)
     }
   }
-  if (choices && core.mergeIntoEnums) await core.mergeIntoEnums(choices)
-  if (instance.starter && core.registerStarterOps) core.registerStarterOps([`user.${func}`])
   return effect
 }

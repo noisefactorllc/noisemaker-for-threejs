@@ -220,3 +220,69 @@ test('registerEffectInstance honors explicit starter flag, object-keyed passes, 
     assert.equal(core.starters.has(`user.${nonStarterName}`), false)
   }
 })
+
+test('a param-named samplingRadius fails closed when the definition omits globals', async () => {
+  // Omitting `globals` and passing `globals: {}` describe the same no-parameter definition, so
+  // both spellings must reject a radius that names an undeclared parameter. Only the former was
+  // accepted before, which let an unbound parameter name reach the registered effect.
+  for (const omitGlobals of [false, true]) {
+    for (const radius of [
+      { param: 'ghost' },
+      { max: [{ px: 1 }, { param: 'ghost' }] },
+      { sum: [{ param: 'ghost', scale: 2 }] },
+    ]) {
+      const def = portableV2('ghostParamRadius', { tiling: 'overlap', samplingRadius: radius })
+      if (omitGlobals) delete def.globals
+      const core = makeMockCore()
+      await assert.rejects(
+        () => registerPortableEffect(core, def),
+        /samplingRadius.*'ghost'.*not declared in globals/,
+        JSON.stringify({ omitGlobals, radius }),
+      )
+      assert.equal(core.getEffect('user.ghostParamRadius'), undefined)
+      assert.equal(core.starters.size, 0)
+    }
+  }
+  // A declared parameter still admits both spellings.
+  const declared = portableV2('declaredParamRadius', { tiling: 'overlap', samplingRadius: { param: 'mode' } })
+  const core = makeMockCore()
+  const effect = await registerPortableEffect(core, declared)
+  assert.equal(core.getEffect('user.declaredParamRadius'), effect.instance)
+  assert.deepEqual(effect.instance.samplingRadius, { param: 'mode' })
+
+  const undeclared = portableV2('undeclaredParamRadius', { tiling: 'overlap', samplingRadius: { param: 'nope' } })
+  await assert.rejects(() => registerPortableEffect(makeMockCore(), undeclared), /not declared in globals/)
+})
+
+test('a failed starter registration does not leave the Portable name claimed', async () => {
+  // Starter flagging runs after the lookup aliases land. A throw there used to escape past the
+  // rollback, leaving user.<func> registered so every retry hit the duplicate guard.
+  const core = makeMockCore({ registerStarterOps() { throw new Error('starter registry offline') } })
+  await assert.rejects(
+    () => registerPortableEffect(core, portableV2('starterRollback')),
+    /starter registry offline/,
+  )
+  assert.equal(core.getEffect('user.starterRollback'), undefined)
+  assert.equal(core.getEffect('user/starterRollback'), undefined)
+  assert.equal(core.getEffect('starterRollback'), undefined)
+  // With the registry healthy again the same definition registers cleanly.
+  core.registerStarterOps = (list) => { for (const name of list || []) core.starters.add(name) }
+  const effect = await registerPortableEffect(core, portableV2('starterRollback'))
+  assert.equal(core.getEffect('user.starterRollback'), effect.instance)
+  assert.equal(core.starters.has('user.starterRollback'), true)
+})
+
+test('a failed enum merge does not leave the Portable name claimed', async () => {
+  let failNext = true
+  const core = makeMockCore({
+    mergeIntoEnums() { if (failNext) { failNext = false; throw new Error('enum merge offline') } },
+  })
+  await assert.rejects(
+    () => registerPortableEffect(core, portableV2('enumRollback')),
+    /enum merge offline/,
+  )
+  assert.equal(core.getEffect('user.enumRollback'), undefined)
+  assert.equal(core.starters.has('user.enumRollback'), false)
+  const effect = await registerPortableEffect(core, portableV2('enumRollback'))
+  assert.equal(core.getEffect('user.enumRollback'), effect.instance)
+})
