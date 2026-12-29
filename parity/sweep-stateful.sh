@@ -18,7 +18,10 @@ for name in $EFFECTS; do
   out=$(node "$ROOT/parity/timeseries.mjs" "$ROOT/parity/programs/$name.dsl" --frames 30 --capture 15 --size 128 2>&1) || status=$?
   line=$(echo "$out" | grep -E "worst max-abs-diff" | tail -1)
   m=$(echo "$line" | grep -oE "= [0-9]+([.][0-9]+)?$" | cut -d ' ' -f 2)
-  if [ "$status" -ne 0 ] || [ -z "$m" ]; then
+  # A summary is valid evidence only when it covers at least one sample: the
+  # aggregate is taken across `golden.length`, so `across 0 samples = 0` claims
+  # parity over nothing and must be ERR, never PASS.
+  if [ "$status" -ne 0 ] || [ -z "$m" ] || ! echo "$line" | grep -qE "worst max-abs-diff across [1-9][0-9]* samples = [0-9]+([.][0-9]+)?$"; then
     printf '%s\n' "$out"
     echo "ERR  $name | child exit=$status; valid summary required"
     err=$((err+1)); continue

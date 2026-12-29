@@ -31,6 +31,93 @@ for (const sweep of ['stateful', 'corpus']) {
     })
   }
 }
+function scratch() {
+  const root = mkdtempSync(join(tmpdir(), 'nm-sweep-exit-'))
+  for (const dir of ['parity', 'parity/out', 'parity/programs', 'parity/corpus']) mkdirSync(join(root, dir), { recursive: true })
+  return root
+}
+
+// A summary whose value is empty (`= `) or that covers zero samples is not
+// evidence of parity; the gate must count it as ERR, not PASS.
+for (const [scenario, summary] of [
+  ['valueless-summary', '[ts] probe: worst max-abs-diff across 1 samples = '],
+  ['zero-sample-summary', '[ts] probe: worst max-abs-diff across 0 samples = 0'],
+]) {
+  test(`stateful sweep refuses ${scenario} as passing coverage`, () => {
+    const root = scratch()
+    try {
+      writeFileSync(join(root, 'parity', 'sweep-stateful.sh'), readFileSync(new URL('../parity/sweep-stateful.sh', import.meta.url)))
+      writeFileSync(join(root, 'parity/programs/probe.dsl'), 'noise().write(o0)\n')
+      writeFileSync(join(root, 'parity/timeseries.mjs'), `console.log(${JSON.stringify(summary)})\n`)
+      const run = spawnSync('bash', [join(root, 'parity', 'sweep-stateful.sh'), 'probe'], { encoding: 'utf8', timeout: 10000 })
+      assert.equal(run.error, undefined)
+      assert.notEqual(run.status, 0, run.stdout + run.stderr)
+      assert.match(run.stdout, /ERR {2}probe \| child exit=0; valid summary required/)
+      assert.match(run.stdout, /PASS=0 FAIL=0 ERR=1/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+}
+
+// The corpus sweep reads the same `across <n> samples = <v>` summary, so it
+// needs the same rule: a summary covering zero samples, or carrying no value,
+// is ERR, never PASS.
+for (const [scenario, summary] of [
+  ['valueless-summary', '[ts] probe: worst max-abs-diff across 1 samples = '],
+  ['zero-sample-summary', '[ts] probe: worst max-abs-diff across 0 samples = 0'],
+]) {
+  test(`corpus sweep refuses ${scenario} as passing coverage`, () => {
+    const root = scratch()
+    try {
+      writeFileSync(join(root, 'parity', 'sweep-corpus.sh'), readFileSync(new URL('../parity/sweep-corpus.sh', import.meta.url)))
+      writeFileSync(join(root, 'parity/corpus/probe.dsl'), 'noise().write(o0)\n')
+      writeFileSync(join(root, 'parity/timeseries.mjs'), `console.log(${JSON.stringify(summary)})\n`)
+      const run = spawnSync('bash', [join(root, 'parity', 'sweep-corpus.sh'), '1', '1', '8'], { encoding: 'utf8', timeout: 10000 })
+      assert.equal(run.error, undefined)
+      assert.notEqual(run.status, 0, run.stdout + run.stderr)
+      assert.match(run.stdout, /ERR {2}probe \| no valid summary; child exit=0/)
+      assert.match(run.stdout, /PASS=0 FAIL=0 ERR=1/)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+}
+
+// Index-based sharding: N shards must exist for every i in 0..N-1, and a shard
+// that selects no program covers nothing — it cannot exit 0 as a clean gate.
+test('corpus sweep accepts a single-shard partition (0/1)', () => {
+  const root = scratch()
+  try {
+    writeFileSync(join(root, 'parity', 'sweep-corpus.sh'), readFileSync(new URL('../parity/sweep-corpus.sh', import.meta.url)))
+    writeFileSync(join(root, 'parity/corpus/probe.dsl'), 'noise().write(o0)\n')
+    writeFileSync(join(root, 'parity/timeseries.mjs'), 'console.log("[ts] probe: worst max-abs-diff across 1 samples = 0")\n')
+    const run = spawnSync('bash', [join(root, 'parity', 'sweep-corpus.sh'), '1', '1', '8', '--shard', '0/1'], { encoding: 'utf8', timeout: 10000 })
+    assert.equal(run.error, undefined)
+    assert.equal(run.status, 0, run.stdout + run.stderr)
+    assert.match(run.stdout, /PASS=1 FAIL=0 ERR=0/)
+    assert.match(run.stdout, /shard=0 of 1/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('corpus sweep fails a shard that selects no program', () => {
+  const root = scratch()
+  try {
+    writeFileSync(join(root, 'parity', 'sweep-corpus.sh'), readFileSync(new URL('../parity/sweep-corpus.sh', import.meta.url)))
+    writeFileSync(join(root, 'parity/corpus/probe.dsl'), 'noise().write(o0)\n')
+    writeFileSync(join(root, 'parity/timeseries.mjs'), 'console.log("[ts] probe: worst max-abs-diff across 1 samples = 0")\n')
+    const run = spawnSync('bash', [join(root, 'parity/sweep-corpus.sh'), '1', '1', '8', '--shard', '1/2'], { encoding: 'utf8', timeout: 10000 })
+    assert.equal(run.error, undefined)
+    assert.notEqual(run.status, 0, run.stdout + run.stderr)
+    assert.match(run.stdout + run.stderr, /ERR {2}shard 1\/2 selects no corpus program/)
+    assert.doesNotMatch(run.stdout, /PASS=[1-9]/)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 // Corpus-only: a compile failure on either side fails the gate, including for
 // the programs whose golden side once failed to compile (4bm9AA).
 for (const scenario of ['golden-err-former-exception', 'golden-err', 'candidate-err']) {

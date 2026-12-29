@@ -12,7 +12,7 @@ FRAMES="${1:-20}"; CAPTURE="${2:-10}"; SIZE="${3:-128}"
 SHARD=""
 if [ "${4:-}" = "--shard" ]; then
   SHARD="${5}"
-  if ! [[ "$SHARD" =~ ^[0-9]+/[0-9]+$ ]] || [ "$((10#${SHARD%%/*}))" -ge "$((10#${SHARD##*/}))" ]; then
+  if ! [[ "$SHARD" =~ ^[0-9]+/[0-9]+$ ]] || [ "$((10#${SHARD%%/*}))" -ge "$((10#${SHARD##*/}))" ] || [ "$((10#${SHARD##*/}))" -eq 0 ]; then
     echo "ERR  invalid --shard ${SHARD} (expected i/N with i < N)"; exit 2
   fi
 fi
@@ -32,6 +32,12 @@ if [ -n "$SHARD" ]; then
   done
   CORPUS_DSL=("${filtered[@]}")
   OUT="$ROOT/parity/out/CORPUS.shard${SHARD_IDX}of${SHARD_TOTAL}.txt"
+  # A shard that selected nothing covers no program: exiting 0 would report a
+  # clean gate over an empty slice while the union silently misses its cases.
+  if [ "${#CORPUS_DSL[@]}" -eq 0 ]; then
+    echo "ERR  shard ${SHARD} selects no corpus program (${#CORPUS_DSL[@]} of the fetched corpus; expected at least 1)"
+    exit 1
+  fi
 else
   OUT="$ROOT/parity/out/CORPUS.txt"
 fi
@@ -49,10 +55,13 @@ for prog in "${CORPUS_DSL[@]}"; do
     continue
   fi
   line=$(echo "$out" | grep -E "worst max-abs-diff" | tail -1)
-  if [ "$status" -ne 0 ] || [ -z "$line" ]; then
+  # The summary aggregates across `golden.length`, so `across 0 samples = 0`
+  # reports parity over nothing. As in sweep-stateful.sh, only a summary that
+  # covers at least one sample and carries a value is evidence of parity.
+  if [ "$status" -ne 0 ] || [ -z "$line" ] || ! echo "$line" | grep -qE "worst max-abs-diff across [1-9][0-9]* samples = [0-9]+([.][0-9]+)?$"; then
     printf '%s\n' "$out"
     reason=$(echo "$out" | grep -v '^PARITY-CONSOLE ' | grep -iE "error|not yet|undefined|register" | head -1 | cut -c1-80)
-    echo "ERR  $name | ${reason:-no result; child exit=$status}" | tee -a "$OUT"; err=$((err+1)); rc=1
+    echo "ERR  $name | ${reason:-no valid summary; child exit=$status}" | tee -a "$OUT"; err=$((err+1)); rc=1
     continue
   fi
   m=$(echo "$line" | grep -oE "= [0-9]+([.][0-9]+)?$" | cut -d ' ' -f 2)
