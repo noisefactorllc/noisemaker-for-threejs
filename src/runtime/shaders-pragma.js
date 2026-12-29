@@ -8,6 +8,8 @@
  * `shaders` pragma compile directly through the standard 2.x path.
  */
 
+import { applyAllocationPlan } from './allocate-resources.js'
+
 export const SHADERS_PRAGMA_PATTERN = /^1(?:\.(?:0|[1-9][0-9]*)){0,2}$/
 export const DEFAULT_SHADERS_CDN_ORIGIN = 'https://shaders.noisedeck.app'
 
@@ -339,7 +341,7 @@ export async function compileDslForHost(core, dsl, {
   const pragmaVersion = extractShadersPragma(source, core)
   if (!pragmaVersion) {
     if (loadEffectsForDsl) await loadEffectsForDsl(source)
-    return core.compileGraph(source)
+    return applyAllocationPlan(core.compileGraph(source))
   }
 
   if (typeof core?.createLegacyEdition !== 'function' ||
@@ -357,5 +359,5 @@ export async function compileDslForHost(core, dsl, {
   if (graph && typeof graph === 'object' && !graph.shaders) {
     graph.shaders = pragmaVersion
   }
-  return graph
+  return applyAllocationPlan(graph)
 }
