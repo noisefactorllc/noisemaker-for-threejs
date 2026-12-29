@@ -32,7 +32,7 @@ async function boot() {
   const core = await import('../export-kit/engine/noisemaker-shaders-core.esm.min.js')
   await bootCore(core)
   const choices = {}
-  for (const [ns, eff] of [['synth', 'solid'], ['filter', 'invert']]) {
+  for (const [ns, eff] of [['synth', 'solid'], ['synth', 'noise'], ['filter', 'invert']]) {
     const { default: instance } = await import(`../export-kit/engine/effects/${ns}/${eff}.js`)
     await registerEffectInstance(core, ns, eff, instance, choices)
   }
@@ -310,4 +310,147 @@ test('// stops only at LF, so a CRLF-terminated comment keeps the CR and still a
   assert.deepEqual(brief(core.lex('a\r\nb // t')), [
     ['IDENT', 'a', 1, 1], ['IDENT', 'b', 2, 1], ['COMMENT', '// t', 2, 3], ['EOF', '', 2, 7],
   ])
+})
+
+// Named-argument values stay bound to their own keys when a comment sits after the
+// colon, after the value, after the separating comma, or before `)`. Only the value's
+// own location moves; no value leaks into positional `args` and no key is renamed.
+const NAMED_KW = (call) => Object.entries(call.kwargs).map(([k, v]) => [k, v.type, v.value, v.loc.line, v.loc.col])
+
+test('a comment on either side of a named value keeps both named keys and their values', async () => {
+  const core = await boot()
+  const control = core.parse(core.lex(program('noise(seed: 1, octaves: 2)'))).plans[0].chain[0]
+  assert.deepEqual(Object.keys(control.kwargs), ['seed', 'octaves'])
+  assert.equal(control.args.length, 0)
+  // `seed: 1, octaves: 2` — the value nodes are the only thing a comment may shift.
+  for (const [chain, seedCol, octavesCol] of [
+    ['noise(seed: /*b*/ 1, octaves: 2)', 19, 31],
+    ['noise(seed: 1 /*c*/, octaves: 2)', 13, 31],
+    ['noise(seed: 1, /*d*/ octaves: 2)', 13, 31],
+    ['noise(seed: 1, octaves: /*f*/ 2)', 13, 31],
+    ['noise(seed: /*b*/ 1 /*c*/, /*d*/ octaves: /*f*/ 2 /*e*/)', 19, 49],
+  ]) {
+    const call = core.parse(core.lex(program(chain))).plans[0].chain[0]
+    assert.equal(call.type, 'Call', chain)
+    assert.equal(call.name, 'noise', chain)
+    assert.deepEqual(NAMED_KW(call), [
+      ['seed', 'Number', 1, 3, seedCol],
+      ['octaves', 'Number', 2, 3, octavesCol],
+    ], chain)
+    assert.equal(call.args.length, 0, `${chain} must not gain a positional argument`)
+  }
+})
+
+test('a multiline block comment between a named value and the next key keeps key binding and locations', async () => {
+  const core = await boot()
+  // Line 3 splits inside the comment, so the whole tail of the call lands on line 4.
+  assert.deepEqual(
+    brief(core.lex(program('noise(seed: /* a\nb */ 1, octaves: 2)'))).filter((t) => t[2] >= 3),
+    [
+      ['IDENT', 'noise', 3, 1], ['LPAREN', '(', 3, 6], ['IDENT', 'seed', 3, 7], ['COLON', ':', 3, 11],
+      ['COMMENT', '/* a\nb */', 3, 13], ['NUMBER', '1', 4, 6], ['COMMA', ',', 4, 7],
+      ['IDENT', 'octaves', 4, 9], ['COLON', ':', 4, 16], ['NUMBER', '2', 4, 18], ['RPAREN', ')', 4, 19],
+      ['DOT', '.', 4, 20], ['WRITE', 'write', 4, 21], ['LPAREN', '(', 4, 26],
+      ['OUTPUT_REF', 'o0', 4, 27], ['RPAREN', ')', 4, 29],
+      ['RENDER', 'render', 5, 1], ['LPAREN', '(', 5, 7], ['OUTPUT_REF', 'o0', 5, 8],
+      ['RPAREN', ')', 5, 10], ['EOF', '', 5, 11],
+    ],
+  )
+  const call = core.parse(core.lex(program('noise(seed: /* a\nb */ 1, octaves: 2)'))).plans[0].chain[0]
+  assert.deepEqual(NAMED_KW(call), [['seed', 'Number', 1, 4, 6], ['octaves', 'Number', 2, 4, 18]])
+  assert.equal(call.args.length, 0)
+  // The split comment changes only locations, never the compiled plan.
+  const src = program('noise(seed: /* a\nb */ 1, octaves: 2)')
+  assert.deepEqual(core.compile(src), core.compile(blankComments(core, src)))
+  assert.deepEqual(core.compile(src).diagnostics, [])
+  // Same call with the comment moved to the gap before the second key.
+  const shifted = core.parse(core.lex(program('noise(seed: 1, /* a\nb */ octaves: 2)'))).plans[0].chain[0]
+  assert.deepEqual(NAMED_KW(shifted), [['seed', 'Number', 1, 3, 13], ['octaves', 'Number', 2, 4, 15]])
+})
+
+test('line-splitting comments at every post-key boundary keep both keys, both values and their original locations', async () => {
+  const core = await boot()
+  // Each block comment below ends its own line, so the call drifts from line 3 to
+  // line 7. All of them sit after a `:`, so only the token locations in the list
+  // below can move; key binding must not.
+  const chain = 'noise(seed: /*a\n*/ 1 /*c\n*/, /*d\n*/ octaves: 2 /*e\n*/)'
+  const src = program(chain)
+  const control = core.parse(core.lex(program('noise(seed : 1, octaves: 2)'))).plans[0].chain[0]
+  assert.deepEqual(control.kwargs.seed.value, 1)
+  assert.deepEqual(control.kwargs.octaves.value, 2)
+  // Original token positions, read off the real lexer: the value tokens sit after the
+  // comment that hides them, not at the column they would occupy with the comment removed.
+  assert.deepEqual(
+    brief(core.lex(src)).filter((t) => t[2] >= 3),
+    [
+      ['IDENT', 'noise', 3, 1], ['LPAREN', '(', 3, 6], ['IDENT', 'seed', 3, 7], ['COLON', ':', 3, 11],
+      ['COMMENT', '/*a\n*/', 3, 13], ['NUMBER', '1', 4, 4],
+      ['COMMENT', '/*c\n*/', 4, 6], ['COMMA', ',', 5, 3],
+      ['COMMENT', '/*d\n*/', 5, 5], ['IDENT', 'octaves', 6, 4], ['COLON', ':', 6, 11], ['NUMBER', '2', 6, 13],
+      ['COMMENT', '/*e\n*/', 6, 15], ['RPAREN', ')', 7, 3], ['DOT', '.', 7, 4], ['WRITE', 'write', 7, 5],
+      ['LPAREN', '(', 7, 10], ['OUTPUT_REF', 'o0', 7, 11], ['RPAREN', ')', 7, 13],
+      ['RENDER', 'render', 8, 1], ['LPAREN', '(', 8, 7], ['OUTPUT_REF', 'o0', 8, 8],
+      ['RPAREN', ')', 8, 10], ['EOF', '', 8, 11],
+    ],
+  )
+  const call = core.parse(core.lex(src)).plans[0].chain[0]
+  assert.equal(call.type, 'Call')
+  assert.equal(call.name, 'noise')
+  // Same keys, same values as the comment-free control; only the value locations move.
+  assert.deepEqual(NAMED_KW(call).map(([k, t, v]) => [k, t, v]), [['seed', 'Number', 1], ['octaves', 'Number', 2]])
+  assert.deepEqual(NAMED_KW(call), [['seed', 'Number', 1, 4, 4], ['octaves', 'Number', 2, 6, 13]])
+  assert.equal(call.args.length, 0, 'no named value may be reinterpreted as positional')
+  // Blanking the comments leaves key binding and diagnostics untouched.
+  const blanked = blankComments(core, src)
+  assert.notEqual(blanked, src)
+  assert.deepEqual(NAMED_KW(core.parse(core.lex(blanked)).plans[0].chain[0]), NAMED_KW(call))
+  assert.deepEqual(core.compile(src), core.compile(blanked))
+  assert.deepEqual(core.compile(src).diagnostics, [])
+})
+
+test('a missing ) after a commented named list is still reported at render, after the comments', async () => {
+  const core = await boot()
+  for (const [src, line, start, end] of [
+    // Inline comment before the newline: render still lands on line 3.
+    ['search synth\nnoise(seed: 1 /*c*/\nrender(o0)', 3, 33, 39],
+    // A line-splitting comment pushes render to line 4; the span still covers `render`.
+    ['search synth\nnoise(seed: 1 /*c\n*/, octaves: 2\nrender(o0)', 4, 46, 52],
+  ]) {
+    assert.equal(lexThrows(core, src), null, `${JSON.stringify(src)} must lex cleanly`)
+    let thrown = null
+    try { core.parse(core.lex(src)) } catch (e) { thrown = e }
+    assert.ok(thrown, `expected a parser error for ${JSON.stringify(src)}`)
+    assert.equal(thrown.diagnostic.code, 'P002')
+    assert.equal(thrown.diagnostic.stage, 'parser')
+    assert.deepEqual(thrown.diagnostic.location, { line, column: 1 })
+    assert.equal(thrown.diagnostic.message, `Expect ')' at line ${line} col 1`)
+    assert.deepEqual(thrown.diagnostic.span, { start, end })
+    assert.equal(src.slice(start, end), 'render')
+  }
+})
+
+test('a missing ) after noise(seed: 1 is reported at render on the next line as P002', async () => {
+  const core = await boot()
+  const src = 'search synth\nnoise(seed: 1\nrender(o0)'
+  assert.equal(lexThrows(core, src), null, 'the missing ) is a parser error, not a lexer error')
+  let thrown = null
+  try { core.parse(core.lex(src)) } catch (e) { thrown = e }
+  assert.ok(thrown, 'expected the parser to reject')
+  assert.equal(thrown.name, 'SyntaxError')
+  assert.equal(thrown.diagnostic.code, 'P002')
+  assert.equal(thrown.diagnostic.stage, 'parser')
+  assert.equal(thrown.diagnostic.message, "Expect ')' at line 3 col 1")
+  assert.deepEqual(thrown.diagnostic.location, { line: 3, column: 1 })
+  // The span covers the token the parser gave up on, not the unclosed `(`.
+  assert.deepEqual(thrown.diagnostic.span, { start: 27, end: 33 })
+  assert.equal(src.slice(27, 33), 'render')
+})
+
+// A comment placed between a key and its `:` is not covered here. This test only
+// checks that the comment-free spelling with the same spacing binds both keys.
+test('the comment-free spaced spelling of noise(seed : 1, octaves: 2) binds both keys', async () => {
+  const core = await boot()
+  const spaced = core.parse(core.lex(program('noise(seed : 1, octaves: 2)'))).plans[0].chain[0]
+  assert.deepEqual(NAMED_KW(spaced), [['seed', 'Number', 1, 3, 14], ['octaves', 'Number', 2, 3, 26]])
+  assert.equal(spaced.args.length, 0)
 })
