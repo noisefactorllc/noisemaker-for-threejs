@@ -177,6 +177,35 @@ test('a trailing comma after a positional subchain name is P002 at the comma', (
   assert.equal(subchainNode('noise().subchain(name: "a",) { .blur() }.write(o0)\n').name, 'a')
 })
 
+test('a positional argument list rejects a second token as P002, not a P006 value error', () => {
+  // The positional path reads at most one string and then demands ')', so nothing
+  // after that value can be reinterpreted: a numeric positional, a positional
+  // followed by a keyword, and a positional string where a key belongs each blame
+  // the token that stopped the list. Only the keyword path validates values.
+  for (const [args, column] of [
+    ['1', 18], // the digit itself, never checked as a name value
+    ['"a", id: "b"', 21], // the comma, which only the keyword path consumes
+    ['name: "a", "b"', 29], // the bare string where a key is required
+  ]) {
+    subchainFails(`noise().subchain(${args}) { .blur() }.write(o0)\n`, 'P002',
+      `Expect ')' after subchain arguments at line 3 col ${column}`)
+  }
+  // Discrimination against the named path: `name: 1` is the P006 control in its
+  // own test, at col 24. Reading the same value positionally must not reuse that
+  // diagnostic, so the two codes have to differ; a parser that re-ran the value
+  // check on the positional path fails here and on the exact P002 messages above.
+  const diagnostic = src => {
+    try { core.parse(core.lex(HEAD + src)) } catch (err) { return err.diagnostic }
+    return null
+  }
+  const positional = diagnostic('noise().subchain(1) { .blur() }.write(o0)\n')
+  const named = diagnostic('noise().subchain(name: 1) { .blur() }.write(o0)\n')
+  assert.notEqual(positional.code, named.code) // P002 (missing close) vs P006 (bad value)
+  // Each points at its own value token; the columns differ only by the key prefix.
+  assert.deepEqual([positional.location.column, named.location.column], [18, 24])
+  // Positives for both forms are asserted above (`subchain("a")`, `subchain(name: "a",)`).
+})
+
 test('a keyword-list EOF after a trailing comment reports P002 at the comment token', () => {
   // The keyword path stops after the last value and then wants ')'. Whatever
   // terminates the list is blamed: bare EOF points one past the last character,
