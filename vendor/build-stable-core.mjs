@@ -13,16 +13,33 @@ export function applyPatch(source, patchText) {
   const lines = source.split('\n')
   const result = []
   let cursor = 0
-  for (const section of patchText.split(/(?=^@@ )/m).slice(1)) {
+  // A patch that carries no hunk would otherwise return the source unchanged,
+  // which reads as a successful derivation.
+  if (!/^@@ /m.test(patchText)) throw new Error('Stable-core patch has no hunks')
+  for (const section of patchText.split(/(?=^@@ )/m).filter((chunk) => chunk.startsWith('@@ '))) {
     const [header, ...body] = section.replace(/\n$/, '').split('\n')
     const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(header)
     if (!match) throw new Error('Invalid stable-core patch header')
-    const start = Number(match[1]) - 1
+    // git numbers an empty old range by the line it inserts after: `-0,0` is a
+    // creation at the top, and `-3,0` inserts before old line 4. A one-or-more
+    // range (`-3` or `-3,2`) starts at that line. Both map to the same 0-based
+    // insertion point once the 1-based start is honoured.
+    const oldCount = match[2] === undefined ? 1 : Number(match[2])
+    const start = oldCount === 0 ? Number(match[1]) : Number(match[1]) - 1
+    // A hunk may start at most one line past the last one (an append). Further
+    // out, `slice` yields nothing and the body is pasted over the tail, which
+    // returns text no reviewed digest covers.
+    if (start > lines.length - 1) throw new Error('Stable-core patch hunk starts past the end of the source')
     if (start < cursor) throw new Error('Overlapping stable-core patch hunks')
     result.push(...lines.slice(cursor, start))
     cursor = start
     let removed = 0, added = 0
     for (const line of body) {
+      // git notes a line that has no trailing newline on its side with this
+      // marker. The split/join model carries terminators implicitly, so it
+      // cannot reproduce that shape; refuse it instead of returning text that
+      // silently differs from the reviewed digest.
+      if (line === '\\ No newline at end of file') throw new Error('Unsupported stable-core patch line terminator')
       const marker = line[0]
       const text = line.slice(1)
       if (marker === ' ' || marker === '-') {

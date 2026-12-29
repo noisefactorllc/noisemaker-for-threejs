@@ -111,3 +111,23 @@ test('the 2.x kit dispatch waits for parity and every installed-package consumer
   assert.ok(consumerJobs.length >= 2, `consumer jobs: ${consumerJobs}`)
   for (const name of consumerJobs) assert.ok(needs.includes(name), `dispatch-2x must need ${name}`)
 })
+
+// `needs` alone does not gate a release: a job that soft-fails reports success,
+// so the dispatch would wait for a red consumer gate and still ship. Neither
+// the gate, the steps inside it, nor the dispatch that consumes it may swallow
+// a failure.
+test('no installed-package consumer gate and no kit dispatch soft-fails', () => {
+  const all = jobs()
+  const gated = Object.entries(all)
+    .filter(([, body]) => body.some((line) => line.includes('parity/installed-consumer.mjs')))
+    .map(([name]) => name)
+  assert.ok(gated.length >= 2, `consumer jobs: ${gated}`)
+  for (const name of [...gated, 'dispatch', 'dispatch-2x']) {
+    const body = all[name]
+    assert.ok(body, `no ${name} job`)
+    assert.ok(!body.some((line) => line.includes('continue-on-error')), `${name} must not soft-fail`)
+    for (const step of stepsOf(body)) {
+      assert.doesNotMatch(step, /\|\|\s*true/, `${name} must not ignore an exit status`)
+    }
+  }
+})
