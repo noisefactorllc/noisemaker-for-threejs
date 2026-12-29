@@ -174,6 +174,21 @@ const MEDIA_INPUT_ID = /^(?:imageTex_step_\d+|id_.+_imageTex)$/
 // Scope suffix added by the expander (`_chain_N` or element-id `_id_<key>@<op>`).
 const UNSCOPED_STATE_SUFFIX = /(?:_chain_\d+|_id_.+)$/
 
+// Surface tables are plain objects, so `table[name]` also finds inherited Object.prototype
+// members (toString, constructor, valueOf, ...). A global surface named after one of those
+// would then resolve to a function instead of a render target and misbind feedback/global
+// writes, so every lookup goes through these own-property guards (mirrors the reference
+// webgl2 `state.writeSurfaces[name]` after `Object.hasOwn` filtering of surface names).
+function ownKey (table, key) {
+  if (!table || typeof key !== 'string') return undefined
+  return Object.hasOwn(table, key) ? table[key] : undefined
+}
+
+function ownSurface (surfaces, name) {
+  const value = ownKey(surfaces, name)
+  return value && typeof value === 'object' ? value : undefined
+}
+
 // A THREE.Texture keeps its bottom row first (uv v = 0 at the bottom, as three draws it
 // on a mesh). Bound to media()'s input, it is copied top row first once per frame, so
 // media() shows it the way three.js draws it.
@@ -636,7 +651,7 @@ export class ThreeBackend extends Backend {
         const u = this.textures.get(unscoped)
         if (u) return u.texture
       }
-      const surf = state.surfaces?.[globalName]
+      const surf = ownSurface(state.surfaces, globalName)
       if (surf) return surf.texture
       return null
     }
@@ -648,8 +663,9 @@ export class ThreeBackend extends Backend {
   resolveOutputTarget(pass, state) {
     let outputId = pass.outputs?.color ?? Object.values(pass.outputs || {})[0]
     const globalName = this.parseGlobalName(outputId)
-    if (globalName && state.writeSurfaces && state.writeSurfaces[globalName]) {
-      outputId = state.writeSurfaces[globalName]
+    if (globalName) {
+      const remap = ownKey(state.writeSurfaces, globalName)
+      if (remap) outputId = remap
     }
     return this.textures.get(outputId)?.target ?? null
   }
@@ -1101,8 +1117,9 @@ export class ThreeBackend extends Backend {
   // Resolve an output id (handling global-surface write resolution) to its texture info.
   resolveOutputInfo(outputId, state) {
     const globalName = this.parseGlobalName(outputId)
-    if (globalName && state.writeSurfaces && state.writeSurfaces[globalName]) {
-      outputId = state.writeSurfaces[globalName]
+    if (globalName) {
+      const remap = ownKey(state.writeSurfaces, globalName)
+      if (remap) outputId = remap
     }
     return this.textures.get(outputId)
   }
@@ -1188,7 +1205,7 @@ export class ThreeBackend extends Backend {
         const stateInputId = pass.inputs.xyzTex || pass.inputs.inputTex
         if (stateInputId) {
           const g = this.parseGlobalName(stateInputId)
-          refTex = g ? (state.surfaces?.[g] || this.textures.get(stateInputId)) : this.textures.get(stateInputId)
+          refTex = g ? (ownSurface(state.surfaces, g) || this.textures.get(stateInputId)) : this.textures.get(stateInputId)
         }
       } else {
         const outId = pass.outputs?.color ?? Object.values(pass.outputs || {})[0]
@@ -1496,7 +1513,10 @@ export class ThreeBackend extends Backend {
     const unscoped = texId.replace(UNSCOPED_STATE_SUFFIX, '')
     if (unscoped !== texId && (info = this.textures.get(unscoped))) return info
     const g = this.parseGlobalName(texId)
-    if (g && state.surfaces?.[g]) return state.surfaces[g]
+    if (g) {
+      const surf = ownSurface(state.surfaces, g)
+      if (surf) return surf
+    }
     return null
   }
 
