@@ -170,20 +170,53 @@ test('comments between array elements are skipped, before a trailing comma too',
   assert.deepEqual(stepArgs(result, 'synth.solid').color, [1, 2])
 })
 
+test('a comment before the closing bracket does not break the literal', async () => {
+  for (const literal of ['[1 /* tail */]', '[1, 2 /* tail */]', '[1, 2, /* tail */]']) {
+    const ast = await parse(`solid(color: ${literal})`)
+    const arg = firstArgChain(ast).kwargs.color
+    assert.equal(arg.type, 'ArrayLiteral', literal)
+    assert.deepEqual(arg.elements.map((n) => n.value), literal === '[1 /* tail */]' ? [1] : [1, 2], literal)
+  }
+})
+
+test('array elements keep the expression kind of each argument', async () => {
+  const strings = await parse("solid(color: ['a', 'b'])")
+  assert.deepEqual(
+    firstArgChain(strings).kwargs.color.elements.map((n) => [n.type, n.value]),
+    [['String', 'a'], ['String', 'b']],
+  )
+
+  const colors = await parse('solid(color: [#ff00ff, #0f0])')
+  assert.deepEqual(
+    firstArgChain(colors).kwargs.color.elements.map((n) => [n.type, n.value]),
+    [['Color', [1, 0, 1, 1]], ['Color', [0, 1, 0, 1]]],
+  )
+
+  const numbers = await parse('solid(color: [-1, +2, 1 + 2, (1 + 2) * -3])')
+  assert.deepEqual(
+    firstArgChain(numbers).kwargs.color.elements.map((n) => [n.type, n.value]),
+    [['Number', -1], ['Number', 2], ['Number', 3], ['Number', -9]],
+  )
+})
+
 test('elisions and a missing bracket are rejected at parse time', async () => {
   const cases = [
-    ['solid(color: [,])', /Unexpected token COMMA/],
-    ['solid(color: [1,,2])', /Unexpected token COMMA/],
-    ['solid(color: [1, 2)', /Expected ']'/],
-    ['solid(color: [1 2])', /Expected ']'/],
+    // [chain, expected exact diagnostic message, line, column]
+    ['solid(color: [,])', "Unexpected token COMMA at line 3 col 15", 3, 15],
+    ['solid(color: [1,,2])', "Unexpected token COMMA at line 3 col 17", 3, 17],
+    ['solid(color: [1, 2)', "Expected ']' at line 3 col 19", 3, 19],
+    ['solid(color: [1 2])', "Expected ']' at line 3 col 17", 3, 17],
+    ['solid(color: [1, 2', "Expected ']' at line 3 col 19", 3, 19],
+    ['solid(color: [\n  1,\n  2\n', "Expected ']' at line 6 col 1", 6, 1],
   ]
-  for (const [chain, pattern] of cases) {
+  for (const [chain, message, line, column] of cases) {
     await assert.rejects(
       () => parse(chain),
       (error) => {
         assert.equal(error.name, 'SyntaxError', `${chain} throws a SyntaxError`)
         assert.equal(error.diagnostic?.code, 'P001', `${chain} reports P001`)
-        assert.match(error.message, pattern, chain)
+        assert.equal(error.message, message, chain)
+        assert.deepEqual(error.diagnostic?.location, { line, column }, chain)
         return true
       },
     )
