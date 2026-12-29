@@ -71,7 +71,11 @@ if (files.length === 0) {
 const outDir = join(repoRoot, 'parity', 'out')
 mkdirSync(outDir, { recursive: true })
 
-const ledger = {}
+// Null-prototype ledger: a fixture basename is arbitrary text, and a name like
+// `__proto__` (or `constructor`) assigned on a plain `{}` would set the
+// prototype instead of an own key — the row then disappears from the written
+// JSON while PASS/FAIL counters still count it.
+const ledger = Object.create(null)
 let pass = 0, fail = 0, err = 0, worst = 0, excluded = 0, refusal = 0
 let batchOut = ''
 let batchFailure = null

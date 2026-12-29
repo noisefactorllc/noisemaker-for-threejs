@@ -212,6 +212,40 @@ test('a nonzero batched time-series exit cannot be reported as a passing sweep',
   }
 })
 
+test('a fixture named __proto__ produces its own ledger row, not an empty ledger', () => {
+  const temp = mkdtempSync(join(tmpdir(), 'noisemaker-for-threejs-own-key-test-'))
+  // A fixture basename that is a property of Object.prototype: `ledger[name] = …`
+  // on a plain `{}` sets the prototype instead of an own key, so the row vanishes
+  // from JSON.stringify while the counters still report the case as a pass.
+  const name = '__proto__'
+  const program = join(root, 'parity', 'programs', `${name}.dsl`)
+  const partialLedger = join(root, 'parity', 'out', `mode-ledger.${name}.json`)
+  const fake = join(temp, 'fake-timeseries.mjs')
+  writeFileSync(fake, [
+    `console.log('[PASS] ${name}@f1: max-abs-diff=0 mean-abs-diff=0 ssim=1')`,
+    `console.log('[ts] ${name}: worst max-abs-diff across 1 samples = 0')`,
+  ].join('\n'))
+  writeFileSync(program, 'noise().write(o0)\n')
+
+  try {
+    const result = spawnSync(process.execPath, [join(root, 'parity', 'sweep-programs.mjs'), '--filter', name], {
+      encoding: 'utf8',
+      env: { ...process.env, NM_TIMESERIES_SCRIPT: fake },
+    })
+    assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`)
+    assert.ok(result.stdout.includes('PASS=1'), result.stdout)
+    const ledger = JSON.parse(readFileSync(partialLedger, 'utf8'))
+    assert.deepEqual(Object.keys(ledger), [name])
+    assert.equal(Object.getPrototypeOf(ledger), Object.prototype)
+    assert.equal(ledger[name].status, 'PASS')
+    assert.equal(ledger[name].maxAbsDiff, 0)
+  } finally {
+    rmSync(program, { force: true })
+    rmSync(partialLedger, { force: true })
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
 test('text parity uses a deterministic no-font external texture', () => {
   const sidecar = JSON.parse(readFileSync(join(root, 'parity', 'programs', 'text.inject.json'), 'utf8'))
   const dsl = readFileSync(join(root, 'parity', 'programs', 'text.dsl'), 'utf8')
