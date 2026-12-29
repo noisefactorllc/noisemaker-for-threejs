@@ -29,7 +29,10 @@ export function extractShadersPragma(dsl, core = null) {
     return core.extractShadersPragma(dsl)
   }
   if (typeof dsl !== 'string') return null
-  const lines = dsl.replace(/\/\*[\s\S]*?\*\//g, '').split(/\r?\n/)
+  // Split on CRLF, lone CR, or LF: `shaders` pragma programs authored on classic Mac
+  // line endings (or produced by tools that emit bare `\r`) must still be recognized,
+  // otherwise the whole document is one "line" and the pragma is missed.
+  const lines = dsl.replace(/\/\*[\s\S]*?\*\//g, '').split(/\r\n|\r|\n/)
   let sawSearch = false
   for (const rawLine of lines) {
     const line = rawLine.replace(/\/\/.*$/, '').trim()
@@ -141,7 +144,7 @@ function collectReferencedEffectIds(core, dsl, manifest) {
     }
     visit(ast)
   } else {
-    const searchMatch = /^\s*search\s+([^\n]+)/m.exec(dsl)
+    const searchMatch = /^\s*search\s+([^\r\n]+)/m.exec(dsl)
     if (searchMatch) {
       searchNamespaces = searchMatch[1].split(',').map((s) => s.trim()).filter(Boolean)
     }
