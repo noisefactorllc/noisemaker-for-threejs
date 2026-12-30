@@ -51,6 +51,14 @@ const throws = (src, message) => {
   }
   assert.fail(`expected SyntaxError for ${JSON.stringify(src)}`)
 }
+const diagnostic = (src) => {
+  try {
+    core.lex(src)
+  } catch (err) {
+    return err.diagnostic
+  }
+  assert.fail(`expected SyntaxError for ${JSON.stringify(src)}`)
+}
 
 test('balanced nested delimiters stay inside one FUNC span', () => {
   assert.deepEqual(tokens('() => (time * 2 + Math.sin(time))'), [
@@ -166,4 +174,201 @@ test('malformed bodies match reference termination and error handling', () => {
     ['RPAREN', ')', 1, 3],
     ['EOF', '', 1, 4],
   ])
+})
+
+test('the arrow head tolerates spaces and tabs only, and a lone `()` stays two tokens', () => {
+  // No separator required between `)`, `=>` and the body.
+  assert.deepEqual(tokens('()=>a'), [
+    ['FUNC', 'a', 1, 1],
+    ['EOF', '', 1, 6],
+  ])
+  assert.deepEqual(tokens('()\t=>\ta'), [
+    ['FUNC', 'a', 1, 1],
+    ['EOF', '', 1, 8],
+  ])
+  // `=>` with nothing after it is still a FUNC with an empty body.
+  assert.deepEqual(tokens('()  =>'), [
+    ['FUNC', '', 1, 1],
+    ['EOF', '', 1, 7],
+  ])
+  // A `(` `)` that is never followed by `=>` degrades to LPAREN + RPAREN.
+  assert.deepEqual(tokens('()\t'), [
+    ['LPAREN', '(', 1, 1],
+    ['RPAREN', ')', 1, 2],
+    ['EOF', '', 1, 4],
+  ])
+  assert.deepEqual(tokens('()  '), [
+    ['LPAREN', '(', 1, 1],
+    ['RPAREN', ')', 1, 2],
+    ['EOF', '', 1, 5],
+  ])
+  assert.deepEqual(tokens('() ='), [
+    ['LPAREN', '(', 1, 1],
+    ['RPAREN', ')', 1, 2],
+    ['EQUAL', '=', 1, 4],
+    ['EOF', '', 1, 5],
+  ])
+  // A line break in the head is not skipped: `()` is two tokens and `>` is unknown.
+  assert.deepEqual(tokens('()\na'), [
+    ['LPAREN', '(', 1, 1],
+    ['RPAREN', ')', 1, 2],
+    ['IDENT', 'a', 2, 1],
+    ['EOF', '', 2, 2],
+  ])
+  throws('()\n=> a', "Unexpected character '>' at line 2 col 2")
+  // A bare CR is not a line break, so it also breaks the head.
+  throws('()\r=> a', "Unexpected character '>' at line 1 col 5")
+  // Declared parameters are not an arrow head.
+  throws('(a) => a', "Unexpected character '>' at line 1 col 6")
+})
+
+test('an empty body is emitted before the terminator that ends it', () => {
+  assert.deepEqual(tokens('() =>'), [
+    ['FUNC', '', 1, 1],
+    ['EOF', '', 1, 6],
+  ])
+  assert.deepEqual(tokens('() =>\t\t'), [
+    ['FUNC', '', 1, 1],
+    ['EOF', '', 1, 8],
+  ])
+  assert.deepEqual(tokens('() =>,'), [
+    ['FUNC', '', 1, 1],
+    ['COMMA', ',', 1, 6],
+    ['EOF', '', 1, 7],
+  ])
+  assert.deepEqual(tokens('() =>)'), [
+    ['FUNC', '', 1, 1],
+    ['RPAREN', ')', 1, 6],
+    ['EOF', '', 1, 7],
+  ])
+  assert.deepEqual(tokens('() => ;'), [
+    ['FUNC', '', 1, 1],
+    ['SEMICOLON', ';', 1, 7],
+    ['EOF', '', 1, 8],
+  ])
+  // CRLF after `=>` still ends the empty body at the line break.
+  assert.deepEqual(tokens('() =>\r\nb'), [
+    ['FUNC', '', 1, 1],
+    ['IDENT', 'b', 2, 1],
+    ['EOF', '', 2, 2],
+  ])
+})
+
+test('inside a body a bare CR is an ordinary column, never a terminator', () => {
+  assert.deepEqual(tokens('() => a\rb'), [
+    ['FUNC', 'a\rb', 1, 1],
+    ['EOF', '', 1, 10],
+  ])
+  assert.deepEqual(tokens('() => a\r'), [
+    ['FUNC', 'a', 1, 1],
+    ['EOF', '', 1, 9],
+  ])
+  // CRLF terminates at the LF and the next token starts on the following line.
+  assert.deepEqual(tokens('() => a\r\nb'), [
+    ['FUNC', 'a', 1, 1],
+    ['IDENT', 'b', 2, 1],
+    ['EOF', '', 2, 2],
+  ])
+  assert.deepEqual(tokens('() => a\r\n, b'), [
+    ['FUNC', 'a', 1, 1],
+    ['COMMA', ',', 2, 1],
+    ['IDENT', 'b', 2, 3],
+    ['EOF', '', 2, 4],
+  ])
+  // A trailing line comment runs to end of source, so the span keeps it.
+  assert.deepEqual(tokens('() => a // c'), [
+    ['FUNC', 'a // c', 1, 1],
+    ['EOF', '', 1, 13],
+  ])
+  // Only the LF ends both the comment and the span; the CR stays behind.
+  assert.deepEqual(tokens('() => a // c\r\nb'), [
+    ['FUNC', 'a // c', 1, 1],
+    ['IDENT', 'b', 2, 1],
+    ['EOF', '', 2, 2],
+  ])
+})
+
+test('comment and string openers only matter outside a quoted span', () => {
+  assert.equal(only('() => /* "q" , ] */ + 1'), '/* "q" , ] */ + 1')
+  assert.equal(only('() => /*c*/'), '/*c*/')
+  // A comment opener inside a string does not shield the comma from the string scan;
+  // the string simply never closes.
+  throws('() => "a /*', 'Unterminated string literal at line 1 col 7')
+  // Template substitutions keep their commas and parens inside the span.
+  assert.equal(only('() => `a${f(b, c)}d` + 1'), '`a${f(b, c)}d` + 1')
+  // An escaped newline is part of the string, so the comma after it does not terminate.
+  assert.deepEqual(tokens('() => "a\\\n, b"'), [
+    ['FUNC', '"a\\\n, b"', 1, 1],
+    ['EOF', '', 2, 5],
+  ])
+})
+
+test('body-scan errors carry the opener location and the span from the arrow to the end', () => {
+  assert.deepEqual(diagnostic('() => `a'), {
+    code: 'L002',
+    stage: 'lexer',
+    severity: 'error',
+    message: 'Unterminated string literal at line 1 col 7',
+    location: { line: 1, column: 7 },
+    span: { start: 6, end: 8 },
+  })
+  // Offsets and the reported line/column follow the arrow's real position in the source.
+  const str = diagnostic('x\n() => "a')
+  assert.equal(str.code, 'L002')
+  assert.deepEqual(str.location, { line: 2, column: 7 })
+  assert.deepEqual(str.span, { start: 8, end: 10 })
+  const cmt = diagnostic('x\ny\n() => /* open')
+  assert.equal(cmt.code, 'L003')
+  assert.equal(cmt.message, 'Unterminated comment at line 3 col 7')
+  assert.deepEqual(cmt.location, { line: 3, column: 7 })
+  assert.deepEqual(cmt.span, { start: 10, end: 17 })
+})
+
+test('arrows are recognised mid-stream, including inside call arguments', () => {
+  assert.deepEqual(tokens('a\n()\t=> b'), [
+    ['IDENT', 'a', 1, 1],
+    ['FUNC', 'b', 2, 1],
+    ['EOF', '', 2, 8],
+  ])
+  assert.deepEqual(tokens('f(() => a, b)'), [
+    ['IDENT', 'f', 1, 1],
+    ['LPAREN', '(', 1, 2],
+    ['FUNC', 'a', 1, 3],
+    ['COMMA', ',', 1, 10],
+    ['IDENT', 'b', 1, 12],
+    ['RPAREN', ')', 1, 13],
+    ['EOF', '', 1, 14],
+  ])
+  // The first top-level comma ends the outer body, so the nested head stays inside it.
+  assert.deepEqual(tokens('() => () => a, b'), [
+    ['FUNC', '() => a', 1, 1],
+    ['COMMA', ',', 1, 14],
+    ['IDENT', 'b', 1, 16],
+    ['EOF', '', 1, 17],
+  ])
+  assert.deepEqual(tokens('() => a, () => b'), [
+    ['FUNC', 'a', 1, 1],
+    ['COMMA', ',', 1, 8],
+    ['FUNC', 'b', 1, 10],
+    ['EOF', '', 1, 17],
+  ])
+})
+
+test('the FUNC span covers head and body while the lexeme is the trimmed body', () => {
+  const lead = core.lex('x () => a')
+  assert.equal(lead[0].type, 'IDENT')
+  const func = lead[1]
+  assert.equal(func.type, 'FUNC')
+  assert.equal(func.lexeme, 'a')
+  assert.equal(func.line, 1)
+  assert.equal(func.col, 3)
+  assert.deepEqual(func.position, { line: 1, column: 3, start: 2, end: 9 })
+  const [spaced] = core.lex('()  =>  (a , b)  ,c')
+  assert.equal(spaced.lexeme, '(a , b)')
+  assert.deepEqual(spaced.position, { line: 1, column: 1, start: 0, end: 17 })
+})
+
+test('source with no arrow at all still yields a single EOF token', () => {
+  assert.deepEqual(tokens(''), [['EOF', '', 1, 1]])
+  assert.deepEqual(tokens('  \n\t '), [['EOF', '', 2, 3]])
 })
