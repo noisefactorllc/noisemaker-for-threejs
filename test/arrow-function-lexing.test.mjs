@@ -368,6 +368,120 @@ test('the FUNC span covers head and body while the lexeme is the trimmed body', 
   assert.deepEqual(spaced.position, { line: 1, column: 1, start: 0, end: 17 })
 })
 
+test('each closer ends the span only when its own depth is zero', () => {
+  // Depth is tracked per delimiter kind, so a closer of the wrong kind neither
+  // ends the span nor cancels an opener: the counters never cross-check.
+  assert.deepEqual(tokens('() => ]x'), [
+    ['FUNC', '', 1, 1],
+    ['RBRACKET', ']', 1, 7],
+    ['IDENT', 'x', 1, 8],
+    ['EOF', '', 1, 9],
+  ])
+  assert.deepEqual(tokens('() => }x'), [
+    ['FUNC', '', 1, 1],
+    ['RBRACE', '}', 1, 7],
+    ['IDENT', 'x', 1, 8],
+    ['EOF', '', 1, 9],
+  ])
+  // `(` is still open when `]` arrives, so the span runs to end of source and
+  // the top-level comma after it is swallowed into the body.
+  assert.deepEqual(tokens('() => (a] , b'), [
+    ['FUNC', '(a] , b', 1, 1],
+    ['EOF', '', 1, 14],
+  ])
+  // The mirror case: `]` closes its bracket, so the comma terminates normally.
+  assert.deepEqual(tokens('() => [a)] , b'), [
+    ['FUNC', '[a)]', 1, 1],
+    ['COMMA', ',', 1, 12],
+    ['IDENT', 'b', 1, 14],
+    ['EOF', '', 1, 15],
+  ])
+  assert.deepEqual(tokens('() => {a)} , b'), [
+    ['FUNC', '{a)}', 1, 1],
+    ['COMMA', ',', 1, 12],
+    ['IDENT', 'b', 1, 14],
+    ['EOF', '', 1, 15],
+  ])
+  assert.deepEqual(tokens('() => ([}]'), [
+    ['FUNC', '([}]', 1, 1],
+    ['EOF', '', 1, 11],
+  ])
+})
+
+test('the arrow head accepts no separator other than space and tab', () => {
+  throws('()\f=> a', "Unexpected character '\f' at line 1 col 3")
+  throws('()\u000b=> a', "Unexpected character '\u000b' at line 1 col 3")
+  // A no-break space is not ` ` and is not whitespace to the head scan either.
+  throws('()\u00a0=> a', "Unexpected character '\u00a0' at line 1 col 3")
+  // CRLF advances the line first, so the `>` is reported on line 2.
+  throws('()\r\n=> a', "Unexpected character '>' at line 2 col 2")
+  assert.deepEqual(diagnostic('()\f=> a'), {
+    code: 'L001',
+    stage: 'lexer',
+    severity: 'error',
+    message: "Unexpected character '\f' at line 1 col 3",
+    location: { line: 1, column: 3 },
+    span: { start: 2, end: 3 },
+  })
+})
+
+test('multi-line comments in the body keep line and column accounting', () => {
+  assert.deepEqual(tokens('() => /*a\nb*/ x'), [
+    ['FUNC', '/*a\nb*/ x', 1, 1],
+    ['EOF', '', 2, 6],
+  ])
+  assert.deepEqual(tokens('() => 1 /*a\nb*/ , c'), [
+    ['FUNC', '1 /*a\nb*/', 1, 1],
+    ['COMMA', ',', 2, 5],
+    ['IDENT', 'c', 2, 7],
+    ['EOF', '', 2, 8],
+  ])
+  // An error after a multi-line comment is located from the body scan's own
+  // counter, not from the token's start line.
+  assert.deepEqual(diagnostic('() => /*a\nb*/ "x'), {
+    code: 'L002',
+    stage: 'lexer',
+    severity: 'error',
+    message: 'Unterminated string literal at line 2 col 5',
+    location: { line: 2, column: 5 },
+    span: { start: 14, end: 16 },
+  })
+  assert.deepEqual(diagnostic('() => /*a\r\nb*/ "x'), {
+    code: 'L002',
+    stage: 'lexer',
+    severity: 'error',
+    message: 'Unterminated string literal at line 2 col 5',
+    location: { line: 2, column: 5 },
+    span: { start: 15, end: 17 },
+  })
+  // The same accounting holds before the head: the FUNC starts after the comment.
+  assert.deepEqual(tokens('x /*a\nb*/ () => a'), [
+    ['IDENT', 'x', 1, 1],
+    ['COMMENT', '/*a\nb*/', 1, 3],
+    ['FUNC', 'a', 2, 5],
+    ['EOF', '', 2, 12],
+  ])
+})
+
+test('deep nesting and nested heads stay one span; non-string input is a TypeError', () => {
+  const deep = `${'('.repeat(64)}a${')'.repeat(64)}`
+  assert.equal(only(`() => ${deep}`), deep)
+  assert.equal(only('() => () => () => a'), '() => () => a')
+  const rejects = (value, message) => {
+    try {
+      core.lex(value)
+    } catch (err) {
+      assert.equal(err.name, 'TypeError', String(value))
+      assert.equal(err.message, message, String(value))
+      return
+    }
+    assert.fail(`expected TypeError for ${String(value)}`)
+  }
+  rejects(null, 'lex() expects a string source, got null')
+  rejects(undefined, 'lex() expects a string source, got undefined')
+  rejects(42, 'lex() expects a string source, got number')
+})
+
 test('source with no arrow at all still yields a single EOF token', () => {
   assert.deepEqual(tokens(''), [['EOF', '', 1, 1]])
   assert.deepEqual(tokens('  \n\t '), [['EOF', '', 2, 3]])
