@@ -189,6 +189,51 @@ export function canonicalizeFloat(value) {
 }
 
 /**
+ * Collect `uniform <type> <declarator>[, <declarator>]*;` statements from GLSL source
+ * into [{ type, name, isArray }], one entry per declarator.
+ *
+ * GLSL lets one statement declare several names (`uniform int seed, frame;`), so
+ * scanning for a single `uniform <type> <name>;` silently dropped every comma-separated
+ * one — an `int`/`uint` there lost its classification and reached the driver unrounded.
+ *
+ * The scan is linear: the head regex takes the keyword, the type, and the first
+ * declarator, then a sticky continuation consumes each `, <name>` starting from the
+ * current offset (no rescan of the statement per declarator). A statement only counts
+ * when a `;` follows the list, so a struct/UBO block head or a truncated declaration
+ * is rejected as a whole instead of contributing bogus names.
+ */
+function scanUniformDeclarations(source) {
+  const body = stripShaderComments(source)
+  const declarations = []
+  // Fresh regex objects per call: `lastIndex` is mutable scan state.
+  const head = /\buniform\s+(?:(?:highp|mediump|lowp)\s+)?(\w+)\s+(\w+)\s*(\[[^\[\]]*\])?/g
+  const tail = /\s*,\s*(\w+)\s*(\[[^\[\]]*\])?/y
+  const terminator = /\s*;/y
+  let m
+  while ((m = head.exec(body))) {
+    const type = m[1]
+    const declarators = [{ name: m[2], isArray: Boolean(m[3]) }]
+    let end = m.index + m[0].length
+    for (;;) {
+      tail.lastIndex = end
+      const more = tail.exec(body)
+      if (!more) break
+      declarators.push({ name: more[1], isArray: Boolean(more[2]) })
+      end += more[0].length
+    }
+    terminator.lastIndex = end
+    if (!terminator.test(body)) {
+      // Not a declaration statement: resume the keyword search after the list we just
+      // walked, so a rejected run is never re-scanned from its start (keeps O(n)).
+      head.lastIndex = end
+      continue
+    }
+    for (const declarator of declarators) declarations.push({ type, ...declarator })
+  }
+  return declarations
+}
+
+/**
  * Parse `uniform vecN <name>;` declarations from GLSL source into {name: components}.
  *
  * Load-bearing for color params: the graph resolves `type: color` to a 4-element RGBA
@@ -208,16 +253,10 @@ export function parseUniformSizes(source) {
   // `__proto__` was silently dropped. The result stays an ordinary object literal
   // because callers compare it to `{}` and spread it into program records.
   const sizes = {}
-  // `[^\[\]]*` not `[^\]]*`: a nested `[` inside the bracket body made the array
-  // group and the trailing `;` fight over the same run of text at every start
-  // offset, so a source with many unterminated `uniform vec4 c [` prefixes cost
-  // quadratic time (128 KB took ~2 s). Excluding `[` keeps the scan linear and
-  // parses the same declarations: a nested `[` is never a valid array declaration.
-  const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\[\]]*\])\s*)?;/g
-  const body = stripShaderComments(source)
-  let m
-  while ((m = re.exec(body))) {
-    const [, type, name, isArray] = m
+  // Commas separate declarators; each one is classified independently (see
+  // scanUniformDeclarations). Arrays stay skipped: a `vec3 k[9]` uniform is uploaded
+  // whole, not fitted to three components.
+  for (const { type, name, isArray } of scanUniformDeclarations(source)) {
     if (isArray) continue
     const c = GLSL_UNIFORM_COMPONENTS[type]
     // defineProperty, not `sizes[name] =`: keeps a `__proto__` uniform as an own key.
@@ -227,18 +266,20 @@ export function parseUniformSizes(source) {
 }
 
 /**
- * Parse `uniform <type> <name>;` declarations from GLSL source into {name: glslType}.
- * Skips samplers and array uniforms, matching parseUniformSizes (comments stripped first).
+ * Parse `uniform <type> <name>[, <name>]*;` declarations from GLSL source into
+ * {name: glslType}. Skips samplers and array uniforms, matching parseUniformSizes
+ * (comments stripped first).
+ *
+ * Shares scanUniformDeclarations with parseUniformSizes: this map is what makes
+ * `coerceTypedUniformValue` round an int/uint at all, so a declarator this scan misses
+ * reaches the driver unrounded. The previous single-declarator regex required `;`
+ * directly after the first name, so `uniform int seed, frame;` contributed *no* types
+ * at all — and a name the sizes map knows stayed unclassified in the types map.
  */
 export function parseUniformTypes(source) {
   // Same own-key discipline as parseUniformSizes.
   const types = {}
-  // Same bracket class as parseUniformSizes (see the quadratic-scan note there).
-  const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\[\]]*\])\s*)?;/g
-  const body = stripShaderComments(source)
-  let m
-  while ((m = re.exec(body))) {
-    const [, type, name, isArray] = m
+  for (const { type, name, isArray } of scanUniformDeclarations(source)) {
     if (isArray) continue
     if (GLSL_UNIFORM_COMPONENTS[type]) {
       Object.defineProperty(types, name, { value: type, enumerable: true, writable: true, configurable: true })

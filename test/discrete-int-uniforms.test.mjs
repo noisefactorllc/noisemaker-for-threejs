@@ -491,6 +491,97 @@ test('ThreeBackend.setUniform maps bool to 0/1 by rounding and leaves non-bool t
   assert.deepEqual(material.uniforms.pair.value, [true, false])
 })
 
+test('comma-separated uniform declarators keep their type and size together', () => {
+  // GLSL allows `uniform int seed, frame;`. A single-declarator regex required `;`
+  // directly after the first name, so the whole statement contributed no types — every
+  // name stayed unclassified even though the sizes scan reported it. The two scans must
+  // agree on every declarator, since a name with a size but no type bypasses rounding.
+  const src = [
+    'uniform int seed, frame;',
+    'uniform highp uint mask, flags;',
+    'uniform vec3 a, b[2];',
+    'uniform ivec2 grid, tile;',
+    'uniform float gain;',
+  ].join('\n')
+  assert.deepEqual(resources.parseUniformTypes(src), {
+    seed: 'int',
+    frame: 'int',
+    mask: 'uint',
+    flags: 'uint',
+    a: 'vec3',
+    grid: 'ivec2',
+    tile: 'ivec2',
+    gain: 'float',
+  })
+  // Arrays in the list are skipped on both scans; their siblings still survive.
+  assert.deepEqual(resources.parseUniformSizes(src), {
+    seed: 1,
+    frame: 1,
+    mask: 1,
+    flags: 1,
+    a: 3,
+    grid: 2,
+    tile: 2,
+    gain: 1,
+  })
+  // Both maps expose exactly the same key set for a comma statement.
+  assert.deepEqual(Object.keys(resources.parseUniformTypes('uniform int seed, frame;')), ['seed', 'frame'])
+  assert.deepEqual(Object.keys(resources.parseUniformSizes('uniform int seed, frame;')), ['seed', 'frame'])
+})
+
+test('a comma declarator list may span lines and keep a precision qualifier', () => {
+  // Newlines and the qualifier sit between the keyword and the list, not inside it, so a
+  // sticky continuation off the first declarator still walks the whole list.
+  const src = 'uniform highp ivec3\n  origin,\n  extent,\n  padding;'
+  assert.deepEqual(resources.parseUniformTypes(src), { origin: 'ivec3', extent: 'ivec3', padding: 'ivec3' })
+  assert.deepEqual(resources.parseUniformSizes(src), { origin: 3, extent: 3, padding: 3 })
+  // A trailing comma is not a declarator: the statement is malformed, so it contributes
+  // nothing rather than inventing a name from the next token.
+  assert.deepEqual(resources.parseUniformTypes('uniform int a, ;'), {})
+})
+
+test('a rejected statement is dropped whole instead of contributing a bogus name', () => {
+  // A UBO/struct head has no `;` after the brace list, and a truncated declaration has no
+  // `;` at all: neither may publish a uniform. The scan resumes after the walked list, so
+  // the real declaration that follows is still found.
+  assert.deepEqual(resources.parseUniformTypes('uniform Block { vec4 c; } blk;'), {})
+  assert.deepEqual(resources.parseUniformSizes('uniform Block { vec4 c; } blk;'), {})
+  const truncated = 'uniform int a\nthen uniform int b;'
+  assert.deepEqual(resources.parseUniformTypes(truncated), { b: 'int' })
+  assert.deepEqual(resources.parseUniformSizes(truncated), { b: 1 })
+})
+
+test('comma-declared int/uint uniforms are rounded at draw time, not passed through', async () => {
+  const backend = new ThreeBackend(makeMockRenderer())
+  const prog = await backend.compileProgram('comma-prog', {
+    glsl: [
+      '#version 300 es',
+      'precision highp float;',
+      'precision highp int;',
+      'uniform int seed, frame;',
+      'uniform uint mask, flags;',
+      'uniform float gain;',
+      'out vec4 fragColor;',
+      'void main() { fragColor = vec4(float(seed + frame), float(mask + flags), gain, 1.0); }',
+    ].join('\n'),
+  })
+  const { material, uniformSizes, uniformTypes } = prog
+  assert.equal(uniformTypes.frame, 'int')
+  assert.equal(uniformTypes.flags, 'uint')
+  // Every declarator of the statement rounds; an untyped one would keep 2.5 as-is.
+  backend.setUniform(material, 'seed', 2.5, uniformSizes, uniformTypes)
+  backend.setUniform(material, 'frame', 2.5, uniformSizes, uniformTypes)
+  assert.equal(material.uniforms.seed.value, 3)
+  assert.equal(material.uniforms.frame.value, 3)
+  backend.setUniform(material, 'mask', -1, uniformSizes, uniformTypes)
+  backend.setUniform(material, 'flags', 4.5, uniformSizes, uniformTypes)
+  assert.equal(material.uniforms.mask.value, 4294967295)
+  assert.equal(material.uniforms.flags.value, 5)
+  // The float in the same program still passes through the comma-aware scan unchanged.
+  backend.setUniform(material, 'gain', 2.5, uniformSizes, uniformTypes)
+  assert.equal(material.uniforms.gain.value, 2.5)
+})
+
 test('coerceDiscreteInt canonicalizes the -0.5 tie and small-negative truncation to +0', () => {
   // Math.round(-0.5) is -0 and (-0.9 | 0) is -0: both must leave the coercion as +0 so a
   // signed zero never reaches the int/uint upload path, and unsigned must accept them
