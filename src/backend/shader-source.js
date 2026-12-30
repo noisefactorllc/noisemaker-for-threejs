@@ -14,8 +14,15 @@
  * comments do not nest; pass `{ nested: true }` for WGSL, where a block comment may
  * contain further block comments. Single pass, so cost stays linear in the source length.
  */
-export function stripShaderComments(source, { nested = false } = {}) {
+export function stripShaderComments(source, options = {}) {
   if (typeof source !== 'string' || source === '') return source
+  // Read the flag from an own property only: a truthy `nested` inherited from
+  // Object.prototype (prototype pollution) or from a prototype-supplied options bag
+  // must not silently switch a GLSL source to WGSL nesting. Non-object bags (null,
+  // strings, numbers) are ignored instead of being dereferenced.
+  const nested = options !== null && options !== undefined
+    && Object.hasOwn(Object(options), 'nested')
+    && Boolean(options.nested)
   const n = source.length
   let out = ''
   let i = 0
@@ -62,8 +69,14 @@ export function stripShaderComments(source, { nested = false } = {}) {
  * (e.g. render/render3d) put a doc-comment block ahead of it, so the directive is not
  * on line 1. The `m` flag matches it at the start of any line; without `g` only the
  * first (real) directive goes. The terminator is CRLF, CR, or LF (or absent at EOF).
+ *
+ * Leading indentation is any horizontal whitespace, not just space and tab: a
+ * byte-order mark ahead of `#version` (editors that save UTF-8 with BOM) or a stray
+ * form feed / vertical tab would otherwise leave the directive in place, so three.js
+ * would prepend a second `#version` and the GLSL3 compile would fail. Line breaks are
+ * excluded from that run, so blank lines above the directive are preserved.
  */
 export function stripVersion(source) {
   if (typeof source !== 'string') return source
-  return source.replace(/^[ \t]*#version[^\r\n]*(?:\r\n|\r|\n)?/m, '')
+  return source.replace(/^[^\S\r\n]*#version[^\r\n]*(?:\r\n|\r|\n)?/m, '')
 }
