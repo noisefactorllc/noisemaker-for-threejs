@@ -51,14 +51,34 @@ const brief = (tokens) => tokens.map((t) => [t.type, t.lexeme, t.line, t.col])
 
 // Blanks every COMMENT token's characters with spaces, preserving length and newlines,
 // so line/column and therefore all diagnostics stay identical.
+// `position.start`/`position.end` are UTF-16 code-unit offsets, so the buffer must be
+// split on code units too. Spreading `[...src]` walks code points and shifts the
+// blanking window by one slot per surrogate pair, leaving comment text behind.
 function blankComments(core, src) {
-  const chars = [...src]
+  const chars = src.split('')
   for (const token of core.lex(src)) {
     if (token.type !== 'COMMENT') continue
     const { start, end } = token.position
     for (let i = start; i < end; i++) if (chars[i] !== '\n') chars[i] = ' '
   }
   return chars.join('')
+}
+
+// Drops the parser-side comment annotations from a compiled result so two sources that
+// differ only in comment text can be compared structurally. These keys hold comment
+// lexemes the parser attached to nodes (`leadingComments`, `commentsBefore`, …); they
+// are not part of the executed plan and legitimately differ from the blanked spelling,
+// because a blanked source no longer has a COMMENT token to attach.
+const COMMENT_KEYS = new Set(['leadingComments', 'trailingComments', 'commentsBefore', 'commentsAtEnd'])
+function withoutComments(value) {
+  if (Array.isArray(value)) return value.map(withoutComments)
+  if (!value || typeof value !== 'object') return value
+  const out = {}
+  for (const [key, inner] of Object.entries(value)) {
+    if (COMMENT_KEYS.has(key)) continue
+    out[key] = withoutComments(inner)
+  }
+  return out
 }
 
 function lexThrows(core, src) {
@@ -453,4 +473,405 @@ test('the comment-free spaced spelling of noise(seed : 1, octaves: 2) binds both
   const spaced = core.parse(core.lex(program('noise(seed : 1, octaves: 2)'))).plans[0].chain[0]
   assert.deepEqual(NAMED_KW(spaced), [['seed', 'Number', 1, 3, 14], ['octaves', 'Number', 2, 3, 26]])
   assert.equal(spaced.args.length, 0)
+})
+
+// --- Comment-flanking boundaries -------------------------------------------------
+// Each block below pins behavior read off the shipped engine, including the places
+// where a comment is NOT interchangeable with plain whitespace.
+
+test('blankComments preserves UTF-16 length and strips every comment delimiter', async () => {
+  const core = await boot()
+  // The lexer reports `position.start`/`position.end` as UTF-16 code-unit offsets.
+  // A helper that indexes a spread `[...src]` walks code points instead, so any
+  // astral character earlier in the line shifts the blanking window one slot per
+  // surrogate pair and leaves comment text behind.
+  for (const src of [
+    'x /* 😀 */ y',
+    'solid("😀", /*c*/ 0.5)',
+    '/*𝕏*/ q',
+    'search synth\nsolid("🇺🇸", /*c*/ 0.5).write(o0)\nrender(o0)',
+  ]) {
+    const blanked = blankComments(core, src)
+    assert.equal(blanked.length, src.length, `length must be preserved for ${JSON.stringify(src)}`)
+    assert.ok(!blanked.includes('/*'), `no /* may survive in ${JSON.stringify(blanked)}`)
+    assert.ok(!blanked.includes('//'), `no // may survive in ${JSON.stringify(blanked)}`)
+    // Every non-comment token keeps its exact lexeme at its exact span.
+    const before = core.lex(src).filter((t) => t.type !== 'COMMENT' && t.type !== 'EOF')
+    const after = core.lex(blanked).filter((t) => t.type !== 'COMMENT' && t.type !== 'EOF')
+    assert.deepEqual(brief(after), brief(before), JSON.stringify(src))
+  }
+})
+
+test('an astral literal keeps plan and diagnostic parity once its comment is blanked', async () => {
+  const core = await boot()
+  const src = 'search synth\nsolid("😀", /*c*/ 0.5).write(o0)\nrender(o0)'
+  const blanked = blankComments(core, src)
+  assert.notEqual(blanked, src)
+  assert.deepEqual(core.compile(blanked), core.compile(src))
+  // `solid` resolves, but the second positional argument is not part of its
+  // signature, so the single diagnostic is S001 at the offending string's column.
+  assert.deepEqual(core.compile(src).diagnostics.map((d) => d.code), ['S001'])
+  // That column sits after the astral pair, so code-unit/code-point span math is
+  // exercised; blanking must not shift it.
+  assert.deepEqual(core.compile(src).diagnostics.map((d) => d.location), [{ line: 2, column: 7 }])
+})
+
+test('a comment between a keyword value and its colon is not skipped, unlike a space', async () => {
+  const core = await boot()
+  // Space spelling parses; the comment spelling leaves `seed` followed by COMMENT,
+  // so parseKwarg/parseCall never reach the colon.
+  const spaced = core.parse(core.lex(program('noise(seed : 1, octaves: 2)'))).plans[0].chain[0]
+  assert.deepEqual(NAMED_KW(spaced).map(([k, , v]) => [k, v]), [['seed', 1], ['octaves', 2]])
+  for (const chain of ['noise(seed /*c*/ : 1, octaves: 2)', 'noise(seed /*c*/: 1)']) {
+    let thrown = null
+    try { core.parse(core.lex(program(chain))) } catch (e) { thrown = e }
+    assert.ok(thrown, `expected a parser error for ${chain}`)
+    assert.equal(thrown.diagnostic.code, 'P002', chain)
+    assert.equal(thrown.diagnostic.stage, 'parser', chain)
+    // The span is the colon the parser gave up on, not the comment.
+    const loc = thrown.diagnostic.location
+    assert.match(thrown.diagnostic.message, new RegExp(`^Expect '\\)' at line ${loc.line} col ${loc.column}$`), chain)
+  }
+})
+
+test('a comment between a callee name and its ( is a hard error whose span is the comment', async () => {
+  const core = await boot()
+  // Whitespace is allowed there; a comment is not. Pin the code, stage and span so a
+  // future change that starts tolerating it shows up as a deliberate edit.
+  for (const [src, code] of [
+    ['search synth\nsolid(0.5).write(o0)\nrender /*c*/ (o0)', 'P001'],
+    ['search synth\nsolid /*c*/ (0.5).write(o0)\nrender(o0)', 'P001'],
+    ['search synth\nsolid(0.5).write /*c*/ (o0)\nrender(o0)', 'P001'],
+  ]) {
+    let thrown = null
+    try { core.compile(src) } catch (e) { thrown = e }
+    assert.ok(thrown, `expected compile() to reject ${JSON.stringify(src)}`)
+    assert.equal(thrown.diagnostic.code, code, src)
+    assert.equal(thrown.diagnostic.stage, 'parser', src)
+    const { start, end } = thrown.diagnostic.span
+    assert.equal(src.slice(start, end), '/*c*/', `${JSON.stringify(src)} span must cover the comment`)
+    const loc = thrown.diagnostic.location
+    assert.equal(thrown.diagnostic.message, `Expect '(' at line ${loc.line} col ${loc.column}`, src)
+  }
+})
+
+test('the seed directive rejects a comment before its value and reports the comment span', async () => {
+  const core = await boot()
+  assert.deepEqual(core.compile('search synth\nseed 7\nrender(o0)').diagnostics, [])
+  assert.deepEqual(core.compile('search synth\nseed     7\nrender(o0)').diagnostics, [])
+  for (const src of ['search synth\nseed /*c*/ 7\nrender(o0)', 'search synth\nseed/*c*/ 7\nrender(o0)']) {
+    let thrown = null
+    try { core.compile(src) } catch (e) { thrown = e }
+    assert.ok(thrown, `expected a seed error for ${JSON.stringify(src)}`)
+    assert.equal(thrown.diagnostic.code, 'P011')
+    assert.equal(thrown.diagnostic.stage, 'parser')
+    const { start, end } = thrown.diagnostic.span
+    assert.equal(src.slice(start, end), '/*c*/')
+    const loc = thrown.diagnostic.location
+    assert.equal(
+      thrown.diagnostic.message,
+      `The seed must be a whole number from 0 to 4294967295 at line ${loc.line} col ${loc.column}`,
+    )
+  }
+  // After the value the comment is harmless.
+  assert.deepEqual(core.compile('search synth\nseed 7 /*c*/\nrender(o0)').diagnostics, [])
+})
+
+test('search tolerates a trailing comment but not one before the namespace', async () => {
+  const core = await boot()
+  const okTail = core.parse(core.lex('search synth /*c*/\nsolid(0.5).write(o0)\nrender(o0)'))
+  assert.deepEqual(okTail.namespace.searchOrder ?? okTail.namespace.order, ['synth'])
+  let thrown = null
+  try { core.compile('search /*c*/ synth\nsolid(0.5).write(o0)\nrender(o0)') } catch (e) { thrown = e }
+  assert.ok(thrown, 'expected a P004 for a comment between search and its namespace')
+  assert.equal(thrown.diagnostic.code, 'P004')
+  assert.equal(thrown.diagnostic.stage, 'parser')
+  assert.equal('search /*c*/ synth'.slice(thrown.diagnostic.span.start, thrown.diagnostic.span.end), '/*c*/')
+})
+
+test('/*/ and /*** are unterminated, and bare delimiters never emit a COMMENT', async () => {
+  const core = await boot()
+  // `/*/` has no `*/`, so the whole run is unterminated and reports at its opener.
+  for (const [src, start, end] of [['/*/', 0, 3], ['a /*/', 2, 5], ['/***', 0, 4], ['/* *', 0, 4]]) {
+    const err = lexThrows(core, src)
+    assert.ok(err, `expected L003 for ${JSON.stringify(src)}`)
+    assert.equal(err.diagnostic.code, 'L003', src)
+    assert.deepEqual(err.diagnostic.location, { line: 1, column: start + 1 }, src)
+    assert.deepEqual(err.diagnostic.span, { start, end }, src)
+    assert.equal(err.diagnostic.message, `Unterminated comment at line 1 col ${start + 1}`, src)
+  }
+  // A lone `/` or `*`, or the two separated, are plain operator tokens at EOF.
+  assert.deepEqual(brief(core.lex('a /')), [['IDENT', 'a', 1, 1], ['SLASH', '/', 1, 3], ['EOF', '', 1, 4]])
+  assert.deepEqual(brief(core.lex('a / *')), [
+    ['IDENT', 'a', 1, 1], ['SLASH', '/', 1, 3], ['STAR', '*', 1, 5], ['EOF', '', 1, 6],
+  ])
+  // An empty `//` is still one COMMENT token that spans exactly its two characters.
+  assert.deepEqual(brief(core.lex('a //')), [['IDENT', 'a', 1, 1], ['COMMENT', '//', 1, 3], ['EOF', '', 1, 5]])
+})
+
+test('trailingComments keeps order, keeps duplicates, and is absent (not empty) when unused', async () => {
+  const core = await boot()
+  const base = 'search synth\nsolid(0.5).write(o0)\nrender(o0)'
+  const tail = (t) => core.parse(core.lex(base + t))
+  // No trailing comment: the key is absent entirely, so callers can rely on the shape.
+  assert.equal('trailingComments' in tail(''), false)
+  assert.deepEqual(tail(' /* a */').trailingComments, ['/* a */'])
+  assert.deepEqual(tail(' /* a */ /* b */').trailingComments, ['/* a */', '/* b */'])
+  assert.deepEqual(tail('\n/*c*/\n').trailingComments, ['/*c*/'])
+  // Identical lexemes are not de-duplicated and order is source order, not sorted.
+  assert.deepEqual(tail(' /* a */ /* a */').trailingComments, ['/* a */', '/* a */'])
+  assert.deepEqual(tail(' /* b */ // a').trailingComments, ['/* b */', '// a'])
+  // A comment before `render` belongs to render, not to the trailing list.
+  const before = core.parse(core.lex('search synth\nsolid(0.5).write(o0)\n/*c*/ render(o0)'))
+  assert.equal('trailingComments' in before, false)
+  assert.deepEqual(before.render.leadingComments, ['/*c*/'])
+})
+
+test('a comment never opens a nested comment, and a stray closer stays an operator', async () => {
+  const core = await boot()
+  // A `/*` inside a `//` run is plain text: the line comment still ends at LF.
+  assert.deepEqual(brief(core.lex('a // /* b')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '// /* b', 1, 3], ['EOF', '', 1, 10],
+  ])
+  assert.deepEqual(brief(core.lex('a // /*\nb')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '// /*', 1, 3], ['IDENT', 'b', 2, 1], ['EOF', '', 2, 2],
+  ])
+  // `*/` inside a `//` run is plain text too, not a closer and not an error.
+  assert.deepEqual(brief(core.lex('a // */ b')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '// */ b', 1, 3], ['EOF', '', 1, 10],
+  ])
+  // Block comments do not nest: the run ends at the FIRST `*/`, so an inner opener
+  // is just characters and the tail is source again.
+  assert.deepEqual(brief(core.lex('a /* /* */ b')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '/* /* */', 1, 3], ['IDENT', 'b', 1, 12], ['EOF', '', 1, 13],
+  ])
+  // A `*/` after a closed block comment is not consumed as a closer; it lexes as
+  // STAR then SLASH, which the parser rejects later rather than the lexer.
+  assert.deepEqual(brief(core.lex('a /* */ */ b')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '/* */', 1, 3],
+    ['STAR', '*', 1, 9], ['SLASH', '/', 1, 10], ['IDENT', 'b', 1, 12], ['EOF', '', 1, 13],
+  ])
+  // Two adjacent comments are two tokens, not one merged run.
+  assert.deepEqual(brief(core.lex('a /* */ /* */ b')).filter((t) => t[0] === 'COMMENT'), [
+    ['COMMENT', '/* */', 1, 3], ['COMMENT', '/* */', 1, 9],
+  ])
+})
+
+test('a CR inside a comment is text; only LF advances the line counter', async () => {
+  const core = await boot()
+  // `//` runs end at LF only, so a CRLF line comment keeps the CR in its lexeme but
+  // still ends the token before the LF, and the next line starts at col 1.
+  assert.deepEqual(brief(core.lex('a // x\r\nb')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '// x\r', 1, 3], ['IDENT', 'b', 2, 1], ['EOF', '', 2, 2],
+  ])
+  // A bare CR is not a line break for a `//` run: the comment swallows the rest.
+  assert.deepEqual(brief(core.lex('a // x\rb')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '// x\rb', 1, 3], ['EOF', '', 1, 9],
+  ])
+  // Inside a block comment a CRLF advances the line but a lone CR does not.
+  assert.deepEqual(brief(core.lex('a /* x\r\n y */ b')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '/* x\r\n y */', 1, 3], ['IDENT', 'b', 2, 7], ['EOF', '', 2, 8],
+  ])
+  assert.deepEqual(brief(core.lex('a /* x\r y */ b')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '/* x\r y */', 1, 3], ['IDENT', 'b', 1, 14], ['EOF', '', 1, 15],
+  ])
+  // The parser keeps the CR as part of the trailing comment lexeme.
+  const trailing = core.parse(core.lex(program('solid(0.5)', '\n// x\r\n')))
+  assert.deepEqual(trailing.trailingComments, ['// x\r'])
+})
+
+test('a comment-only source still lexes to EOF and fails on the missing search', async () => {
+  const core = await boot()
+  // A comment-only source lexes to comments plus exactly one EOF — never a bare
+  // empty token list, and never a phantom trailing token.
+  for (const src of ['', '   ', '\n\n', '/* only */', '// only', '/*a*/ /*b*/', '\n/*a*/ // b\n']) {
+    const tokens = core.lex(src)
+    assert.deepEqual(
+      brief(tokens).filter((t) => t[0] !== 'COMMENT' && t[0] !== 'EOF'), [],
+      JSON.stringify(src),
+    )
+    assert.equal(tokens.length, tokens.filter((t) => t.type === 'COMMENT').length + 1, JSON.stringify(src))
+    assert.equal(tokens[tokens.length - 1].type, 'EOF', JSON.stringify(src))
+    assert.equal(tokens.filter((t) => t.type === 'EOF').length, 1, JSON.stringify(src))
+  }
+  // compile() rejects them all with P004, and the span is the zero-width EOF point
+  // at the very end of the source — not at the comment.
+  for (const [src, line, column] of [
+    ['', 1, 1], ['   ', 1, 4], ['\n\n', 3, 1],
+    ['/* only */', 1, 11], ['// only', 1, 8], ['/*a*/ /*b*/', 1, 12],
+  ]) {
+    let thrown = null
+    try { core.compile(src) } catch (e) { thrown = e }
+    assert.ok(thrown, `expected P004 for ${JSON.stringify(src)}`)
+    assert.equal(thrown.diagnostic.code, 'P004', src)
+    assert.equal(thrown.diagnostic.stage, 'parser', src)
+    assert.deepEqual(thrown.diagnostic.location, { line, column }, src)
+    assert.deepEqual(thrown.diagnostic.span, { start: src.length, end: src.length }, src)
+  }
+  // A program with a valid search and no chains is accepted with no diagnostics.
+  for (const src of ['search synth\nrender(o0)', 'search synth\n/*c*/\nrender(o0)', 'search synth']) {
+    assert.deepEqual(core.compile(src).diagnostics, [], JSON.stringify(src))
+  }
+})
+
+test('a comment quoting a delimiter does not leak into the token stream', async () => {
+  const core = await boot()
+  // A block comment containing `"` must not start a string; a line comment
+  // containing `*/` must not close anything.
+  assert.deepEqual(brief(core.lex('solid(/*"*/ 0.5) // */')), [
+    ['IDENT', 'solid', 1, 1], ['LPAREN', '(', 1, 6], ['COMMENT', '/*"*/', 1, 7],
+    ['NUMBER', '0.5', 1, 13], ['RPAREN', ')', 1, 16], ['COMMENT', '// */', 1, 18],
+    ['EOF', '', 1, 23],
+  ])
+  // Blanking both comments leaves the same program shape with the same spans.
+  const src = 'solid(/*"*/ 0.5) // */'
+  const blanked = blankComments(core, src)
+  assert.equal(blanked, 'solid(      0.5)      ')
+  assert.deepEqual(
+    brief(core.lex(blanked)).filter((t) => t[0] !== 'COMMENT' && t[0] !== 'EOF'),
+    brief(core.lex(src)).filter((t) => t[0] !== 'COMMENT' && t[0] !== 'EOF'),
+  )
+})
+
+test('an unterminated comment reports its opener line/col across CRLF and bare CR', async () => {
+  const core = await boot()
+  // LF and CRLF both advance the line; a bare CR does not. The span is always the
+  // two-character opener, never the end of the source.
+  for (const [src, line, column, start, end] of [
+    ['a\nb /*', 2, 3, 4, 6],
+    ['a\r\nb /*', 2, 3, 5, 7],
+    ['a\rb /*', 1, 5, 4, 6],
+  ]) {
+    const err = lexThrows(core, src)
+    assert.ok(err, `expected L003 for ${JSON.stringify(src)}`)
+    assert.equal(err.diagnostic.code, 'L003', src)
+    assert.deepEqual(err.diagnostic.location, { line, column }, src)
+    assert.deepEqual(err.diagnostic.span, { start, end }, src)
+    assert.equal(src.slice(start, end), '/*', src)
+    assert.equal(err.diagnostic.message, `Unterminated comment at line ${line} col ${column}`, src)
+  }
+})
+
+test('lex rejects non-string sources with a TypeError instead of coercing', async () => {
+  const core = await boot()
+  for (const [value, label] of [[null, 'null'], [undefined, 'undefined'], [5, 'number'], [{}, 'object'], [[], 'object']]) {
+    let thrown = null
+    try { core.lex(value) } catch (e) { thrown = e }
+    assert.ok(thrown, `expected lex() to reject ${label}`)
+    assert.equal(thrown.constructor, TypeError, label)
+    assert.equal(thrown.message, `lex() expects a string source, got ${label}`, label)
+    assert.equal(thrown.diagnostic, undefined, `${label} must not carry a diagnostic`)
+  }
+})
+
+test('a comment after a completed argument is skipped, but not after the write/render output', async () => {
+  const core = await boot()
+  // Contract pinned from the shipped engine: inside an argument list a COMMENT that
+  // follows a finished argument or precedes the first one is simply skipped, so the
+  // call still parses. This holds for positional args, named args, and the subchain body.
+  for (const chain of [
+    'solid(0.5 /*c*/)',
+    'solid(/*c*/0.5)',
+    'noise(seed: 1 /*c*/)',
+    'noise(/*c*/seed: 1)',
+    'read(o0).subchain(name: "s") { /*c*/ .invert() }',
+    'read(o0). /*c*/ invert()',
+  ]) {
+    let thrown = null
+    let plan = null
+    try { plan = core.compile(program(chain)) } catch (e) { thrown = e }
+    assert.equal(thrown, null, `expected ${JSON.stringify(chain)} to compile`)
+    // The comment is inert for *execution*: the same program with it blanked produces a
+    // plan that differs at most in the recorded comment text. `leadingComments` is a
+    // parser-side annotation, so a strict deepEqual against the blanked source would fail
+    // for any chain where the comment lands before a call (see the subchain/dot cases).
+    assert.deepEqual(withoutComments(plan), withoutComments(core.compile(blankComments(core, program(chain)))))
+    // A comment that sits inside an argument list is dropped rather than recorded, so
+    // no chain node may carry a comment field for those two spellings.
+    if (!chain.includes('.')) {
+      for (const node of plan.plans[0].chain) {
+        assert.equal(node.leadingComments, undefined, chain)
+        assert.equal(node.trailingComments, undefined, chain)
+      }
+    }
+  }
+  // The output argument of write/render is the documented exception: a comment
+  // directly after `o0` is NOT skipped, so the parser stops on it. The diagnostic must
+  // point at the comment's own lexed line/col, not at `)` and not at EOF.
+  for (const [src, code] of [
+    ['search synth, filter\nsolid(0.5).write(o0 /*c*/)\nrender(o0)', 'P002'],
+    ['search synth, filter\nread(o0).invert().write(o0)\nrender(o0 /*c*/)', 'P002'],
+    ['search synth, filter\nread(o0).invert().write(o0)\nrender(/*c*/ o0)', 'P005'],
+  ]) {
+    let thrown = null
+    try { core.compile(src) } catch (e) { thrown = e }
+    assert.ok(thrown, `expected compile() to reject ${JSON.stringify(src)}`)
+    assert.equal(thrown.diagnostic.code, code, src)
+    assert.equal(thrown.diagnostic.stage, 'parser', src)
+    const { start, end } = thrown.diagnostic.span
+    assert.equal(src.slice(start, end), '/*c*/', `${src} span must cover the comment`)
+    const comment = core.lex(src).find((t) => t.type === 'COMMENT')
+    assert.deepEqual(thrown.diagnostic.location, { line: comment.line, column: comment.col }, src)
+  }
+})
+
+test('an empty block comment is one COMMENT token and never merges with a neighbour', async () => {
+  const core = await boot()
+  // `/**/` has an empty body; `/***/` and `/****/` put asterisks against the closer, so
+  // the closer must be the final `*/` of the run, not the first `*` followed by `/`.
+  for (const [src, lexeme, end] of [['/**/', '/**/', 4], ['/***/', '/***/', 5], ['/****/', '/****/', 6]]) {
+    assert.deepEqual(brief(core.lex(src)), [
+      ['COMMENT', lexeme, 1, 1],
+      ['EOF', '', 1, end + 1],
+    ], src)
+  }
+  // Adjacent to real tokens and to another comment, each run stays its own token and the
+  // following token's column is unchanged by the star count.
+  assert.deepEqual(brief(core.lex('a/***/b')), [
+    ['IDENT', 'a', 1, 1], ['COMMENT', '/***/', 1, 2], ['IDENT', 'b', 1, 7], ['EOF', '', 1, 8],
+  ])
+  assert.deepEqual(brief(core.lex('/**//**/')).filter((t) => t[0] === 'COMMENT'), [
+    ['COMMENT', '/**/', 1, 1], ['COMMENT', '/**/', 1, 5],
+  ])
+})
+
+test('a comment containing an astral character keeps UTF-16 code-unit spans and columns', async () => {
+  const core = await boot()
+  // `position` offsets and `col` are UTF-16 code units, so a two-code-unit character
+  // inside a comment advances both by two; a code-point walk would shift every later
+  // token by one per surrogate pair.
+  const tokens = core.lex('solid(/*\u{1F600}*/ 0.5)')
+  assert.deepEqual(brief(tokens), [
+    ['IDENT', 'solid', 1, 1], ['LPAREN', '(', 1, 6], ['COMMENT', '/*\u{1F600}*/', 1, 7],
+    ['NUMBER', '0.5', 1, 14], ['RPAREN', ')', 1, 17], ['EOF', '', 1, 18],
+  ])
+  assert.deepEqual(tokens[2].position, { line: 1, column: 7, start: 6, end: 12 })
+  assert.equal(tokens[2].lexeme.length, 6)
+  // Blanking it with the shared helper keeps the source length in the same units and
+  // touches only the comment windows, which is only true when the window is measured in
+  // the same code-unit space as `position`.
+  const src = 'solid(/*\u{1F600}*/ 0.5) // \u{1F600}'
+  const blanked = blankComments(core, src)
+  assert.equal(blanked.length, src.length)
+  const comments = core.lex(src).filter((t) => t.type === 'COMMENT')
+  assert.deepEqual(comments.map((t) => [t.position.start, t.position.end]), [[6, 12], [18, 23]])
+  // Every index outside a comment window is byte-for-byte preserved.
+  const inside = new Set()
+  for (const t of comments) for (let i = t.position.start; i < t.position.end; i++) inside.add(i)
+  for (let i = 0; i < src.length; i++) {
+    if (inside.has(i)) assert.equal(blanked[i], ' ', `index ${i}`)
+    else assert.equal(blanked[i], src[i], `index ${i}`)
+  }
+  assert.equal(blanked, 'solid(       0.5)      ')
+})
+
+test('lex and compile are deterministic and do not mutate a caller-held token array', async () => {
+  const core = await boot()
+  const src = program('solid(0.5 /*c*/)')
+  assert.deepEqual(core.compile(src), core.compile(src))
+  const tokens = core.lex(src)
+  const snapshot = brief(tokens)
+  const first = core.parse(tokens)
+  assert.deepEqual(brief(tokens), snapshot, 'parse() must not rewrite the token array')
+  assert.deepEqual(core.parse(tokens), first, 're-parsing the same tokens must give the same AST')
 })
