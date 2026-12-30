@@ -116,11 +116,16 @@ export class NoisemakerPass {
   // `_id:`, and enumerated in `graph.mediaSteps`. Those are the ids the host binds each frame.
   static detectSourceIds(graph) {
     const ids = new Set()
-    for (const step of graph?.mediaSteps || []) {
+    // A compiled graph normally carries arrays here, but a partially built or
+    // rehydrated graph can carry a non-iterable or a null entry: skip those
+    // rather than throwing out of compile() for the whole program.
+    const steps = Array.isArray(graph?.mediaSteps) ? graph.mediaSteps : []
+    for (const step of steps) {
       if (typeof step?.textureId === 'string' && step.textureId) ids.add(step.textureId)
     }
-    for (const pass of graph?.passes || []) {
-      for (const texId of Object.values(pass.inputs || {})) {
+    const passes = Array.isArray(graph?.passes) ? graph.passes : []
+    for (const pass of passes) {
+      for (const texId of Object.values(pass?.inputs || {})) {
         if (typeof texId === 'string' && (/_step_\d+$/.test(texId) || /^id_.+_imageTex$/.test(texId))) {
           ids.add(texId)
         }
@@ -143,17 +148,32 @@ export class NoisemakerPass {
     if (!this.pipeline) return
     // Bind the incoming scene as the program's external source(s) — a no-op for
     // generative programs (sourceIds empty).
-    if (readBuffer?.texture && this.sourceIds.length) {
+    if (readBuffer?.texture && this.sourceIds?.length) {
+      // EffectComposer can hand over a hidden/0x0 target, and a NaN size would be
+      // uploaded as a NaN sampler scale. Bind the surface at a usable size and tell
+      // media() the same size, so the scene keeps the right scale on both sides.
+      const size = sanitizeSize(readBuffer.width, readBuffer.height, this)
       for (const id of this.sourceIds) {
-        this.pipeline.backend.setExternalTexture(id, readBuffer.texture, readBuffer.width, readBuffer.height)
+        this.pipeline.backend.setExternalTexture(id, readBuffer.texture, size.width, size.height)
       }
       // media() fits the image by imageSize; without it media() assumes its default size
       // and shows the scene at the wrong scale.
-      this.pipeline.setUniform('imageSize', [readBuffer.width, readBuffer.height])
+      this.pipeline.setUniform('imageSize', [size.width, size.height])
     }
-    this._elapsed += deltaTime
-    const t =
-      this.time != null ? this.time : this.loopDuration > 0 ? (this._elapsed / this.loopDuration) % 1 : 0
+    // A NaN/Infinity deltaTime from a paused or stalled composer clock would stick in
+    // `_elapsed` and freeze the program at time NaN. Only a finite, forward delta advances it.
+    if (typeof deltaTime === 'number' && Number.isFinite(deltaTime) && deltaTime > 0) {
+      this._elapsed += deltaTime
+    }
+    // `.time` drives the program manually; a non-number (NaN, a string, an object)
+    // falls back to the accumulated clock instead of uploading garbage.
+    const manual = typeof this.time === 'number' && Number.isFinite(this.time)
+    const loopDuration = this.loopDuration
+    const t = manual
+      ? this.time
+      : loopDuration > 0 && Number.isFinite(loopDuration)
+        ? (this._elapsed / loopDuration) % 1
+        : 0
     withRendererState(this.renderer, () => {
       this.pipeline.render(t)
       const out = this.pipeline.backend.getPresentedTexture()
@@ -166,14 +186,17 @@ export class NoisemakerPass {
     const keys = this.pipeline?.graph?.elementKeys
     if (!keys || !Object.hasOwn(keys, elementId)) return null
     const state = keys[elementId]?.state
-    return state && Object.hasOwn(state, name) ? state[name] : null
+    // A graph entry without state, or one holding an undefined slot, has no key to report.
+    if (!state || !Object.hasOwn(state, name)) return null
+    return state[name] ?? null
   }
 
   /** Own state keys for one compiled step index (`step.temp`), or null. */
   stateKeysOf(stepIndex) {
     const keys = this.pipeline?.graph?.stepStateKeys
     if (!keys || !Object.hasOwn(keys, stepIndex)) return null
-    return { ...keys[stepIndex].state }
+    const state = keys[stepIndex]?.state
+    return state ? { ...state } : null
   }
 
   /** Move live state from one key to another in the running pipeline. */
