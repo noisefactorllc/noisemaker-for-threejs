@@ -256,6 +256,166 @@ test('a repeated _id key is a syntax error, not a duplicate-key warning', async 
   )
 })
 
+test('a comment or newline before a dict literal does not move the P001 column', async () => {
+  const core = await boot()
+  // Leading trivia is skipped before the '{' is examined, so the rejection stays
+  // attached to the brace and never to the comment or the call's '('.
+  await expectBraceRejection('solid(/*c*/ {})', 13)
+  let caught = null
+  try {
+    core.parse(core.lex(program('solid(\n  {})')))
+  } catch (error) {
+    caught = error
+  }
+  assert.ok(caught, 'a dict literal on its own line must still be rejected')
+  assert.equal(caught.diagnostic?.code, 'P001')
+  assert.deepEqual(caught.diagnostic?.location, { line: 4, column: 3 })
+})
+
+test('brace text inside a string literal or a comment never becomes a dict token', async () => {
+  const core = await boot()
+  // The two other ways '{' can reach the source: quoted, and inside a block
+  // comment. Neither produces a brace token, so neither can trip the P001 guard.
+  for (const chain of ['solid(color: "{}")', 'solid(color: [0, 0, 0]) /* {} */']) {
+    const braces = core
+      .lex(program(chain))
+      .filter((token) => token.type === 'LBRACE' || token.type === 'RBRACE')
+    assert.deepEqual(braces, [], `${chain} yields no brace tokens`)
+  }
+
+  const quoted = await compile('read(o0).subchain(name: "{}") { .invert() }')
+  assert.deepEqual(codes(quoted), [])
+  assert.equal(step(quoted, '_subchain_begin').args.name, '{}')
+})
+
+test('brace columns follow UTF-16 offsets for non-ASCII string literals', async () => {
+  const core = await boot()
+  // A 2-code-unit string keeps the following '{' one column later than a
+  // 1-code-unit one; a surrogate pair (astral) must not double again. The
+  // parser's column and the lexer's are the same number for each input.
+  for (const [chain, column] of [
+    ['solid(name: "é", color: {})', 25],
+    ['solid(name: "𝄞", color: {})', 26],
+  ]) {
+    const lbrace = core.lex(program(chain)).find((token) => token.type === 'LBRACE')
+    assert.equal(lbrace?.col, column, `${chain} lexes the '{' at ${column}`)
+    await expectBraceRejection(chain, column)
+  }
+})
+
+test('a positional trailing comma and a doubled comma in a subchain list are errors', async () => {
+  // The keyword form tolerates a trailing comma; the positional form does not,
+  // and an empty slot between two commas is never skipped.
+  for (const [chain, column] of [
+    ['read(o0).subchain("a",) { .invert() }', 22],
+    ['read(o0).subchain(name: "a",,) { .invert() }', 29],
+  ]) {
+    await assert.rejects(
+      () => compile(chain),
+      (error) => {
+        assert.equal(error.diagnostic?.code, 'P002', chain)
+        assert.deepEqual(error.diagnostic?.location, { line: 3, column }, chain)
+        return true
+      },
+    )
+  }
+})
+
+test('mixing a positional and a keyword subchain argument is rejected in either order', async () => {
+  // There is no precedence rule between the two forms: whichever comes second
+  // is the token the P002 points at.
+  for (const [chain, column] of [
+    ['read(o0).subchain("a", name: "b") { .invert() }', 22],
+    ['read(o0).subchain(name: "b", "a") { .invert() }', 30],
+  ]) {
+    await assert.rejects(
+      () => compile(chain),
+      (error) => {
+        assert.equal(error.diagnostic?.code, 'P002', chain)
+        assert.deepEqual(error.diagnostic?.location, { line: 3, column }, chain)
+        return true
+      },
+    )
+  }
+})
+
+test('an empty-string name or id normalizes to null at both ends of the plan', async () => {
+  // '' is a string literal, so it passes the type check, but the plan records
+  // the absent value rather than an empty one, on _subchain_begin and _subchain_end.
+  for (const [chain, expected] of [
+    ['read(o0).subchain(name: "", id: "i") { .invert() }', { name: null, id: 'i' }],
+    ['read(o0).subchain(name: "a", id: "") { .invert() }', { name: 'a', id: null }],
+    ['read(o0).subchain(name: "", id: "") { .invert() }', { name: null, id: null }],
+  ]) {
+    const result = await compile(chain)
+    assert.deepEqual(codes(result), [], chain)
+    assert.deepEqual(step(result, '_subchain_begin').args, expected, chain)
+    assert.deepEqual(step(result, '_subchain_end').args, expected, `${chain} (end)`)
+    const ast = await parse(chain)
+    const node = ast.plans[0].chain.find((entry) => entry.type === 'Subchain')
+    assert.deepEqual([node.name, node.id], [expected.name, expected.id], `${chain} (ast)`)
+  }
+})
+
+test('each subchain reports its own duplicate, and strict mode fails on the first', async () => {
+  const chain = 'read(o0).subchain(name: "a", name: "b") { .invert() }'
+    + '.subchain(id: "x", id: "y") { .invert() }'
+  const result = await compile(chain)
+  assert.deepEqual(
+    (result.diagnostics ?? []).map((d) => [d.code, d.location.column]),
+    [['P009', 30], ['P009', 73]],
+  )
+  const begins = result.plans[0].chain.filter((node) => node.op === '_subchain_begin')
+  assert.deepEqual(begins.map((node) => node.args), [
+    { name: 'b', id: null },
+    { name: null, id: 'y' },
+  ])
+
+  await assert.rejects(
+    () => compile(chain, { subchainArguments: 'strict' }),
+    (error) => {
+      assert.equal(error.diagnostic?.code, 'P009')
+      assert.deepEqual(error.diagnostic?.location, { line: 3, column: 30 })
+      return true
+    },
+  )
+})
+
+test('repeated unknown keys warn per occurrence and interleave with duplicates', async () => {
+  // P008 is emitted once per offending key, unlike P009 which fires per repeat;
+  // diagnostics stay in source order when the two kinds are mixed.
+  const repeated = await compile('read(o0).subchain(nam: "n", nam: "m") { .invert() }')
+  assert.deepEqual(codes(repeated), ['P008', 'P008'])
+  assert.deepEqual(repeated.diagnostics.map((d) => d.location.column), [19, 29])
+  assert.deepEqual(step(repeated, '_subchain_begin').args, { name: null, id: null })
+
+  const mixed = await compile('read(o0).subchain(name: "a", nam: "u", name: "b") { .invert() }')
+  assert.deepEqual(
+    (mixed.diagnostics ?? []).map((d) => [d.code, d.location.column]),
+    [['P008', 30], ['P009', 40]],
+  )
+  assert.equal(step(mixed, '_subchain_begin').args.name, 'b')
+
+  // The reserved-looking _id key is not special here; it is just unknown.
+  const reserved = await compile('read(o0).subchain(name: "a", _id: "x") { .invert() }')
+  assert.deepEqual(codes(reserved), ['P008'])
+  assert.equal(step(reserved, '_subchain_begin').args.name, 'a')
+})
+
+test('a bad value type outranks a later duplicate key', async () => {
+  // The value is type-checked as it is read, so a brace value throws P006 before
+  // the second `name` is ever seen and no P009 is collected.
+  await assert.rejects(
+    () => compile('read(o0).subchain(name: {}, name: "b") { .invert() }'),
+    (error) => {
+      assert.equal(error.diagnostic?.code, 'P006')
+      assert.deepEqual(error.diagnostic?.location, { line: 3, column: 25 })
+      assert.match(error.message, /Expected string value for subchain name/)
+      return true
+    },
+  )
+})
+
 test('an empty subchain body is rejected while its attribute container may be empty', async () => {
   for (const body of ['{ }', '{\n}']) {
     await assert.rejects(
