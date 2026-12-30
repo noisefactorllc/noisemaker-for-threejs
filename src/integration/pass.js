@@ -162,18 +162,33 @@ export class NoisemakerPass {
     }
     // A NaN/Infinity deltaTime from a paused or stalled composer clock would stick in
     // `_elapsed` and freeze the program at time NaN. Only a finite, forward delta advances it.
+    const loopDuration = this.loopDuration
     if (typeof deltaTime === 'number' && Number.isFinite(deltaTime) && deltaTime > 0) {
-      this._elapsed += deltaTime
+      // Only finite deltas are added, yet the SUM can still overflow to Infinity at ~1e308,
+      // and Infinity + x is Infinity forever: the phase would read 0 for the rest of the
+      // pass's life. Even a finite but huge clock (~2^53) loses the increment to rounding
+      // and freezes the same way. Only the phase `elapsed % loopDuration` is ever read, so
+      // keep the accumulator bounded by the loop it normalizes against and restart at the
+      // current delta if the sum still overflows (an unusable duration is never wrapped).
+      let next = this._elapsed + deltaTime
+      if (loopDuration > 0 && Number.isFinite(loopDuration) && next >= loopDuration) {
+        next %= loopDuration
+      }
+      this._elapsed = Number.isFinite(next) ? next : deltaTime
     }
     // `.time` drives the program manually; a non-number (NaN, a string, an object)
     // falls back to the accumulated clock instead of uploading garbage.
     const manual = typeof this.time === 'number' && Number.isFinite(this.time)
-    const loopDuration = this.loopDuration
+    // A usable loopDuration must still survive the division: a subnormal duration (5e-324)
+    // or a clock accumulated past 1e308 makes `_elapsed / loopDuration` Infinity, and
+    // `Infinity % 1` is NaN — the same poisoned time uniform the deltaTime guard avoids.
+    // Normalize only a finite quotient, else pin to 0.
+    const clock = loopDuration > 0 && Number.isFinite(loopDuration)
+      ? (this._elapsed / loopDuration) % 1
+      : 0
     const t = manual
       ? this.time
-      : loopDuration > 0 && Number.isFinite(loopDuration)
-        ? (this._elapsed / loopDuration) % 1
-        : 0
+      : Number.isFinite(clock) ? clock : 0
     withRendererState(this.renderer, () => {
       this.pipeline.render(t)
       const out = this.pipeline.backend.getPresentedTexture()

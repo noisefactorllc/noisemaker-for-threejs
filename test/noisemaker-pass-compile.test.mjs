@@ -2,9 +2,171 @@ import { test, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { bootEngine } from '../vendor/engine.mjs'
+import { registerHooks } from 'node:module'
 
-await bootEngine()
+// Offline harness: `vendor/noisemaker/` is a git-ignored fetch cache and `three` is a peer
+// dependency, so neither exists in a clean checkout. The production modules under test
+// (src/integration/pass.js, src/runtime/create-three-pipeline.js, src/backend/three-backend.js)
+// run unmodified: resolve hooks map `three` to an inert stub and both engine entry points to a
+// shim over the committed export-kit core, so no network or host binary is needed.
+// Static imports are hoisted above registration, so every specifier is loaded dynamically below.
+const KIT = new URL('../export-kit/engine/noisemaker-shaders-core.esm.min.js', import.meta.url).href
+const KIT_EFFECTS = new URL('../export-kit/engine/effects/', import.meta.url).href
+const REGISTER = new URL('../src/effects/register-effect.js', import.meta.url).href
+const PRAGMA = new URL('../src/runtime/shaders-pragma.js', import.meta.url).href
+
+const THREE_STUB = `
+export class Color { constructor () {} }
+export class Vector2 { constructor (x = 0, y = 0) { this.x = x; this.y = y } }
+export class Vector3 { constructor (x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z } }
+export class Vector4 { constructor () {} }
+export class Sphere { constructor (center = new Vector3(), radius = 0) { this.center = center; this.radius = radius } }
+export class BufferAttribute {
+  constructor (array, itemSize = 1) { this.array = array; this.itemSize = itemSize; this.count = Math.floor(array.length / itemSize) }
+}
+export class BufferGeometry {
+  constructor () { this.attributes = {}; this.boundingSphere = null }
+  setAttribute (name, attribute) { this.attributes[name] = attribute; return this }
+  getAttribute (name) { return this.attributes[name] }
+  dispose () {}
+}
+export class Scene { constructor () { this.children = [] } add (object) { this.children.push(object) } }
+export class Camera {}
+export class Mesh { constructor (geometry, material) { this.geometry = geometry; this.material = material; this.frustumCulled = true } }
+export class Points extends Mesh {}
+export class RawShaderMaterial { constructor (options) { Object.assign(this, options || {}) } dispose () {} }
+export class Texture { constructor () { this.mipmaps = [] } dispose () {} }
+export class DataTexture extends Texture { constructor (data) { super(); this.image = { data } } }
+export class WebGLRenderTarget extends Texture {
+  constructor (width, height, options) { super(); this.width = width; this.height = height; this.options = options; this.textures = [new Texture()] }
+  // three exposes the first attachment as a getter; the backend sets target.texture.colorSpace.
+  get texture () { return this.textures[0] }
+  setSize (width, height) { this.width = width; this.height = height }
+}
+export const ColorManagement = { enabled: true }
+export const GLSL3 = '300 es'
+export const AddEquation = 100
+export const CustomBlending = 1
+export const NoBlending = 0
+export const ZeroFactor = 200
+export const OneFactor = 201
+export const SrcColorFactor = 202
+export const OneMinusSrcColorFactor = 203
+export const SrcAlphaFactor = 204
+export const OneMinusSrcAlphaFactor = 205
+export const DstAlphaFactor = 206
+export const OneMinusDstAlphaFactor = 207
+export const DstColorFactor = 208
+export const OneMinusDstColorFactor = 209
+export const FrontSide = 0
+export const BackSide = 1
+export const DoubleSide = 2
+export const LessDepth = 3
+export const NearestFilter = 1003
+export const LinearFilter = 1006
+export const LinearMipmapLinearFilter = 1008
+export const ClampToEdgeWrapping = 1001
+export const RGBAFormat = 1023
+export const NoColorSpace = ''
+export const HalfFloatType = 1016
+export const FloatType = 1015
+export const UnsignedByteType = 1009
+`
+
+// Engine entry point shim: the committed kit core plus the kit's per-effect mini-bundles, read
+// from disk with the same registration the production loader uses (src/effects/register-effect.js).
+const ENGINE_STUB = `
+import * as core from ${JSON.stringify(KIT)}
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { bootCore, registerEffectInstance, finalizeEnums } from ${JSON.stringify(REGISTER)}
+import { compileDslForHost, stripBom } from ${JSON.stringify(PRAGMA)}
+
+export { Backend, FrameExportQueue, Pipeline, WebGL2Backend, compileGraph, createPipeline, extractEffectNamesFromDsl } from ${JSON.stringify(KIT)}
+export { core }
+
+const EFFECTS_BASE = ${JSON.stringify(KIT_EFFECTS)}
+let _booted = false
+const _loaded = new Set()
+
+async function ensureBooted () {
+  if (_booted) return
+  await bootCore(core)
+  _booted = true
+}
+
+async function getManifest () {
+  return JSON.parse(stripBom(await readFile(fileURLToPath(EFFECTS_BASE + 'manifest.json'), 'utf8')))
+}
+
+export async function loadEffects (ids) {
+  if (!Array.isArray(ids)) throw new TypeError('loadEffects expects an array of effect ids')
+  await ensureBooted()
+  const choices = {}
+  for (const id of ids) {
+    if (typeof id !== 'string' || id.length === 0 || _loaded.has(id)) continue
+    const [ns, eff] = id.split('/')
+    try {
+      const mod = await import(new URL(EFFECTS_BASE + ns + '/' + eff + '.js').href)
+      await registerEffectInstance(core, ns, eff, mod.default, choices)
+      _loaded.add(id)
+    } catch (err) {
+      throw new Error('failed to load effect ' + id + ': ' + (err?.message || err))
+    }
+  }
+  await finalizeEnums(core, choices)
+}
+
+export async function loadEffectsForDsl (dsl) {
+  await loadEffects(core.extractEffectNamesFromDsl(dsl, await getManifest()).map((e) => e?.effectId))
+}
+
+export async function compileDsl (dsl, options = {}) {
+  return compileDslForHost(core, dsl, {
+    loadEffectsForDsl,
+    legacyShadersOrigin: options.legacyShadersOrigin ?? null,
+    legacyShadersProvider: options.legacyShadersProvider ?? null,
+    legacyEditions: options.legacyEditions ?? null,
+  })
+}
+
+export async function bootEngine () {
+  await ensureBooted()
+  return { core, compileGraph: core.compileGraph, compileDsl, loadEffects }
+}
+`
+
+const stub = (source) => 'data:text/javascript,' + encodeURIComponent(source)
+
+// The kit core registers custom elements while its module body evaluates, so the globals it
+// reads must exist before the first import; these are the minimum it touches.
+globalThis.HTMLElement = globalThis.HTMLElement || class {}
+globalThis.customElements = globalThis.customElements || {
+  define () {},
+  get () {},
+  whenDefined () { return Promise.resolve() },
+}
+globalThis.window = globalThis.window || globalThis
+globalThis.document = globalThis.document || {
+  createElement () { return { style: {}, getContext () { return null }, appendChild () {}, setAttribute () {} } },
+  createElementNS () { return { style: {} } },
+  head: { appendChild () {} },
+  body: { appendChild () {} },
+}
+
+registerHooks({
+  resolve (specifier, context, nextResolve) {
+    if (specifier === 'three') return { url: stub(THREE_STUB), shortCircuit: true }
+    if (specifier.endsWith('/vendor/engine.mjs') || specifier.endsWith('/engine-browser.js')) {
+      return { url: stub(ENGINE_STUB), shortCircuit: true }
+    }
+    return nextResolve(specifier, context)
+  },
+})
+
+// Engine adapter and pass are loaded on demand, after the hooks above.
+const engine = await import('../vendor/engine.mjs')
+await engine.bootEngine()
 
 const originalFetch = globalThis.fetch
 globalThis.fetch = async (url) => {
@@ -126,6 +288,103 @@ test('NoisemakerPass.compile keeps graph aligned with active pipeline when recom
     assert.equal(pass.graph, firstGraph)
     assert.equal(pass.graph, pass.pipeline.graph)
     assert.deepEqual(pass.sourceIds, [])
+  } finally {
+    pass.dispose()
+  }
+})
+
+test('NoisemakerPass.render never uploads a NaN time for a subnormal loopDuration or an overflowed clock', () => {
+  // `loopDuration > 0 && isFinite` alone is not enough: a subnormal duration makes
+  // `_elapsed / loopDuration` Infinity, and `Infinity % 1` is NaN. The pipeline would
+  // then upload time NaN and freeze the animation. A finite quotient must survive.
+  const cases = [
+    { loopDuration: Number.MIN_VALUE, deltas: [0.5] }, // 5e-324 — a subnormal duration
+    { loopDuration: 1e-320, deltas: [0.5] },
+    { loopDuration: 1e-200, deltas: [0.5] },
+    { loopDuration: 4, deltas: [1e308, 1e308] }, // the accumulated clock overflows to Infinity
+  ]
+  for (const { loopDuration, deltas } of cases) {
+    const times = []
+    const pass = new NoisemakerPass(createMockRenderer(() => false), { width: 64, height: 64, loopDuration })
+    pass.pipeline = {
+      graph: {},
+      setUniform () {},
+      resize () {},
+      render (t) { times.push(t) },
+      dispose () {},
+      backend: { setExternalTexture () {}, getPresentedTexture: () => ({}), blitToTarget () {} },
+    }
+    for (const delta of deltas) pass.render(pass.renderer, null, null, delta)
+    const label = `loopDuration ${loopDuration}`
+    assert.ok(times.length > 0, `${label}: the pipeline was never driven`)
+    for (const t of times) {
+      assert.equal(typeof t, 'number', `${label}: time is not a number`)
+      assert.ok(Number.isFinite(t), `${label}: time ${t} is not finite`)
+      assert.ok(t >= 0 && t < 1, `${label}: time ${t} is outside [0, 1)`)
+    }
+    pass.dispose()
+  }
+
+  // A duration the division cannot overflow keeps its exact normalized value.
+  const exact = []
+  const healthy = new NoisemakerPass(createMockRenderer(() => false), { width: 64, height: 64, loopDuration: 4 })
+  healthy.pipeline = {
+    graph: {},
+    setUniform () {},
+    resize () {},
+    render (t) { exact.push(t) },
+    dispose () {},
+    backend: { setExternalTexture () {}, getPresentedTexture: () => ({}), blitToTarget () {} },
+  }
+  healthy.render(healthy.renderer, null, null, 0.5)
+  healthy.render(healthy.renderer, null, null, 1.5)
+  assert.deepEqual(exact, [0.125, 0.5], 'a usable duration still normalizes exactly')
+  healthy.dispose()
+})
+
+test('NoisemakerPass.render keeps advancing after the accumulator would overflow to Infinity', () => {
+  // Guarding each deltaTime is not enough: finite deltas still SUM past 1e308, and
+  // Infinity + x stays Infinity, so every later frame reads phase 0 — a permanently
+  // frozen animation. Even a merely huge finite clock (~2^53) swallows the increment.
+  const pass = new NoisemakerPass(createMockRenderer(() => false), { width: 64, height: 64, loopDuration: 4 })
+  const times = []
+  pass.pipeline = {
+    graph: {},
+    setUniform () {},
+    resize () {},
+    render (t) { times.push(t) },
+    dispose () {},
+    backend: { setExternalTexture () {}, getPresentedTexture: () => ({}), blitToTarget () {} },
+  }
+  try {
+    for (const delta of [1e308, 1e308]) pass.render(pass.renderer, null, null, delta)
+    for (const t of times) assert.ok(Number.isFinite(t) && t >= 0 && t < 1, `overflowed clock produced ${t}`)
+    assert.ok(Number.isFinite(pass._elapsed), `accumulator stuck at ${pass._elapsed}`)
+
+    // The pass must still animate: a normal frame after the overflow moves the phase.
+    pass.render(pass.renderer, null, null, 1)
+    assert.equal(times.at(-1), 0.25, 'the clock resumes after an overflowed sum')
+
+    // A clock pinned at ~2^53 (where x + small loses to rounding) must wrap, not freeze:
+    // with loopDuration 4 the accumulator is reduced every frame, so 0.5 always lands.
+    const stepping = new NoisemakerPass(createMockRenderer(() => false), { width: 64, height: 64, loopDuration: 4 })
+    const phases = []
+    stepping.pipeline = {
+      graph: {},
+      setUniform () {},
+      resize () {},
+      render (t) { phases.push(t) },
+      dispose () {},
+      backend: { setExternalTexture () {}, getPresentedTexture: () => ({}), blitToTarget () {} },
+    }
+    try {
+      for (const delta of [1e307, 1e307, 0.5]) stepping.render(stepping.renderer, null, null, delta)
+      for (const t of phases) assert.ok(Number.isFinite(t) && t >= 0 && t < 1, `phase ${t} out of range`)
+      assert.equal(phases.at(-1), 0.125, 'an increment still registers after a huge clock')
+      assert.ok(stepping._elapsed < 4, `accumulator ${stepping._elapsed} must stay bounded by the loop`)
+    } finally {
+      stepping.dispose()
+    }
   } finally {
     pass.dispose()
   }
