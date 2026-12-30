@@ -35,10 +35,18 @@ export function routeOf(name) {
 // The original source under the `shaders 1` pragma: the directive goes on the
 // line after `search`, where migrate() puts it.
 export function legacySource(source) {
-  const lines = source.split('\n')
-  const at = lines.findIndex((line) => /^search\s/.test(line))
-  if (at < 0) throw new Error('a legacy-edition program needs a search directive')
-  return [...lines.slice(0, at + 1), 'shaders 1', ...lines.slice(at + 1)].join('\n')
+  // The pragma goes on the line after `search`, matching migrate(): the search
+  // line keeps its own terminator (a lone CR becomes LF, as migrate() emits),
+  // and the rest of the document is copied byte for byte. Splitting on '\n'
+  // alone left a CR-only document unterminated, so `shaders 1` landed after the
+  // last statement instead of after `search`.
+  const found = /^([\s\S]*?^[ \t]*search[ \t][^\r\n]*?)(\r\n|\r|\n|$)/m.exec(source)
+  if (!found) throw new Error('a legacy-edition program needs a search directive')
+  // A lone CR is left in place and the inserted line ends with LF, which is
+  // exactly what migrate() emits for CR-only input.
+  const terminator = found[2] === '\r' ? '\n' : found[2] || '\n'
+  const rest = found[2] === '\r' ? '\r' + source.slice(found[0].length) : source.slice(found[0].length)
+  return found[1] + terminator + 'shaders 1\n' + rest
 }
 
 const codesOf = (error) => (error?.diagnostics ?? []).map((diagnostic) => diagnostic.code)
@@ -66,7 +74,7 @@ export function deriveRoute(core, source) {
   }
   const migrated = core.migrate(source)
   if (migrated.report.some((entry) => entry.kind === 'pragma')) return { lane: 'legacyEdition', source: migrated.source }
-  const camera = migrated.source.split('\n').find((line) => /^camera\(/.test(line))
+  const camera = migrated.source.split(/\r\n|\r|\n/).find((line) => /^camera\(/.test(line))
   if (camera) return { lane: 'excludedExperimental', reason: camera }
   try {
     core.compileGraph(migrated.source)

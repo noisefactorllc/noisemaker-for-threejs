@@ -39,6 +39,60 @@ test('every effects sidecar belongs to a fixture and holds published user effect
   }
 })
 
+// A published Portable definition is called through its `func` name, so a sidecar
+// whose func drifts from its name (or whose params stop being an array) would
+// register an effect the fixture never reaches — the compile test would still
+// pass because the call simply fails to resolve to the definition.
+test('every sidecar effect is addressable and is actually called by its own fixture', () => {
+  const dirs = ['corpus', 'programs']
+  for (const dir of dirs) {
+    const base = new URL(`../parity/${dir}/`, import.meta.url)
+    for (const file of readdirSync(base).filter((f) => f.endsWith('.effects.json'))) {
+      const name = file.replace(/\.effects\.json$/, '')
+      const data = JSON.parse(readFileSync(new URL(file, base), 'utf8'))
+      const source = readFileSync(new URL(`${name}.dsl`, base), 'utf8')
+      for (const effect of data.effects) {
+        assert.equal(effect.func, effect.name, `${file} ${effect.name} func`)
+        assert.ok(!('params' in effect) || Array.isArray(effect.params), `${file} ${effect.name} params`)
+        assert.ok(source.includes(`${effect.name}(`), `${file} never calls ${effect.name}`)
+      }
+    }
+  }
+})
+
+// The manifest is the corpus index the parity sweep renders; a code without a
+// .dsl (or a .dsl missing from the index) silently drops a fixture from a sweep
+// that reports success over what is left.
+test('the corpus manifest indexes exactly the fixtures on disk', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../parity/corpus/manifest.json', import.meta.url), 'utf8'))
+  assert.ok(Array.isArray(manifest), 'manifest is a list')
+  const codes = manifest.map((entry) => entry.code)
+  assert.equal(new Set(codes).size, codes.length, 'a code appears twice')
+  for (const entry of manifest) {
+    assert.equal(entry.file, `${entry.code}.dsl`, `${entry.code} file`)
+    assert.ok(typeof entry.title === 'string' && entry.title.trim() !== '', `${entry.code} title`)
+    assert.ok(fixtures.includes(entry.code), `${entry.code} has no .dsl`)
+  }
+  assert.deepEqual([...codes].sort(), [...fixtures].sort(), 'manifest and disk disagree')
+})
+
+// The fixtures are copied to the archive verbatim and compiled by a validator
+// that treats a lone CR as a line break, so a mixed or CR-only line ending would
+// change how the program tokenises without changing the bytes a reviewer diffs.
+// Trailing-newline style is deliberately not asserted: parity/programs ends every
+// fixture with one and parity/corpus mostly does not, and the compiler accepts
+// both, so pinning either would freeze an accident.
+test('every fixture is LF-only with search on its first line', () => {
+  for (const dir of ['corpus', 'programs']) {
+    const base = new URL(`../parity/${dir}/`, import.meta.url)
+    for (const file of readdirSync(base).filter((f) => f.endsWith('.dsl'))) {
+      const bytes = readFileSync(new URL(file, base))
+      assert.ok(!bytes.includes(13), `${dir}/${file} has a CR`)
+      assert.ok(bytes.toString('utf8').startsWith('search '), `${dir}/${file} does not open with search`)
+    }
+  }
+})
+
 test('every corpus fixture compiles with the reference engine', { skip }, async () => {
   const { core, compileGraph } = await bootEngine()
   const reference = new core.CanvasRenderer({})
