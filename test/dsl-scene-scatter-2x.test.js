@@ -147,6 +147,10 @@ test('the canonical oracle spelling is rejected with P007, at the positional mes
   // Line 3; column 42 is the `m` of `mesh(`, the first positional after `layout:`/`count:`.
   assert.deepEqual(err.diagnostic.location, { line: 3, column: 42 })
   const { start, end } = err.diagnostic.span
+  // The span is the identifier itself (start..end), four characters wide, so slicing with `end`
+  // pins both edges instead of only the start offset.
+  assert.equal(end - start, 4, 'the span covers the whole positional token, not just its first char')
+  assert.equal(src.slice(start, end), 'mesh', 'span covers exactly the offending positional')
   assert.equal(src.slice(start, start + 4), 'mesh', 'span starts on the offending positional')
   // Deterministic: identical diagnostic on a repeat parse.
   assert.deepEqual((await parseError(ORACLE_MIXED)).err.diagnostic, err.diagnostic)
@@ -203,4 +207,139 @@ test('filter .scatter() keeps the mixed-argument rule in place regardless of cha
   assert.equal(err?.diagnostic?.code, 'P007')
   assert.deepEqual(err.diagnostic.location, { line: 3, column: 23 })
   assert.equal(src.slice(err.diagnostic.span.start, err.diagnostic.span.end), 'radius')
+})
+
+test('P007 is symmetric: keyword-first then positional points at the positional token', { skip }, async () => {
+  // The companion of the test above: the rule fires on either ordering, so the diagnostic must
+  // track whichever token arrives second rather than always blaming the keyword.
+  const { src, err } = await parseError('gradient().scatter(radius: 3, 2).write(o1)')
+  assert.equal(err?.diagnostic?.code, 'P007')
+  assert.deepEqual(err.diagnostic.location, { line: 3, column: 31 }, 'column 31 is the bare 2')
+  assert.equal(src.slice(err.diagnostic.span.start, err.diagnostic.span.end), '2')
+})
+
+test('the mixed-argument diagnostic tracks its own line inside a multi-line call', { skip }, async () => {
+  // Location must be computed from the offending token, not from the call's opening paren.
+  const { src, err } = await parseError('scene(scatter(\n  layout: "cloud",\n  mesh("box"))).write(o0)')
+  assert.equal(err?.diagnostic?.code, 'P007')
+  assert.equal(err.diagnostic.location.line, 5, 'the offending positional sits on program line 5')
+  assert.equal(err.diagnostic.location.column, 3)
+  assert.equal(src.slice(err.diagnostic.span.start, err.diagnostic.span.end), 'mesh')
+
+  // A purely keyword multi-line call is still accepted.
+  const ok = await parseError('scene(scatter(layout: "cloud",\n  count: 3,\n  mesh: mesh("box"))).write(o0)')
+  assert.equal(ok.err, null, 'newlines between kwargs do not count as positionals')
+})
+
+test('trailing commas inside scatter() are accepted in both the filter chain and the nested call', { skip }, async () => {
+  const core = await boot()
+  const filter = core.compile(program('gradient().scatter(radius: 2,).write(o1)'))
+  assert.deepEqual(filter.diagnostics, [], 'a trailing comma after the last keyword is not an error')
+  assert.equal(filter.plans[0].chain[1].args.radius, 2)
+
+  const nested = await parseError('scene(scatter(layout: "cloud", count: 3, mesh: mesh("box"),)).write(o0)')
+  assert.equal(nested.err, null, 'the nested three-deep call tolerates a trailing comma')
+})
+
+test('filter .scatter() radius range guards fire at the 1-25 boundaries and clamp', { skip }, async () => {
+  const core = await boot()
+  const at = (radius) => core.compile(program(`gradient().scatter(radius: ${radius}).write(o1)`))
+  // In-range endpoints, including a fractional value, are diagnostic-free.
+  for (const radius of [1, 25, 12.5]) {
+    const result = at(radius)
+    assert.deepEqual(result.diagnostics, [], `radius ${radius} is in range`)
+    assert.equal(result.plans[0].chain[1].args.radius, radius)
+  }
+  // One step outside each endpoint warns with S002 and clamps to the nearest bound.
+  for (const [bad, clamped] of [[0, 1], [26, 25], [-2, 1], [250, 25]]) {
+    const result = at(bad)
+    assert.deepEqual(result.diagnostics.map((d) => d.code), ['S002'], `radius ${bad} warns`)
+    assert.equal(result.diagnostics[0].severity, 'warning', 'out-of-range args warn, they do not fail the compile')
+    assert.equal(result.plans[0].chain[1].args.radius, clamped, `radius ${bad} clamps to ${clamped}`)
+  }
+})
+
+test('scatter() radius defaults, duplicate keywords and non-numeric values behave per contract', { skip }, async () => {
+  const core = await boot()
+  const radiusOf = (line) => core.compile(program(line)).plans[0].chain[1].args.radius
+
+  // Omitted and empty argument lists both fall back to the declared default of 12.
+  assert.equal(radiusOf('gradient().scatter().write(o1)'), 12)
+  assert.equal(radiusOf('gradient().scatter(  ).write(o1)'), 12)
+
+  // Duplicate keywords fold silently, last wins (same rule the 2D kwarg tests pin).
+  const dup = core.compile(program('gradient().scatter(radius: 3, radius: 5).write(o1)'))
+  assert.deepEqual(dup.diagnostics, [], 'duplicate keywords are folded, not diagnosed')
+  assert.equal(dup.plans[0].chain[1].args.radius, 5)
+
+  // A quoted value is an S001 error and the parameter keeps its default.
+  const quoted = core.compile(program('gradient().scatter(radius: "2").write(o1)'))
+  assert.deepEqual(quoted.diagnostics.map((d) => d.code), ['S001'])
+  assert.equal(quoted.plans[0].chain[1].args.radius, 12, 'the invalid value does not leak through')
+})
+
+test('a bare scatter(…) chain is reported as S005 and never reaches a plan', { skip }, async () => {
+  // scatter is a filter, so it cannot start a chain; this pins the failure shape so a future
+  // scatter-as-generator change cannot silently make the oracle spelling "work".
+  const core = await boot()
+  const result = core.compile(program('scatter(layout: "cloud", count: 3, mesh: mesh("box")).write(o0)'))
+  assert.deepEqual(result.diagnostics.map((d) => d.code), ['S005', 'S005'])
+  assert.match(result.diagnostics[0].message, /Illegal chain structure/)
+  assert.deepEqual(result.plans[0].chain, [], 'no step is emitted for the rejected chain')
+})
+
+test('scatter() range guards fire per parameter, once per offending value, on the surviving duplicate', { skip }, async () => {
+  const core = await boot()
+  const run = (line) => {
+    const src = program(line)
+    const result = core.compile(src)
+    // compile()-stage (Sxxx) diagnostics carry a location but no span; the parser-stage ones
+    // (Pxxx) carry both. Resolve a column to source text via the statement's own line.
+    const lineStart = src.indexOf(line)
+    return { result, src, line, lineStart, args: result.plans[0].chain[1].args }
+  }
+
+  // Each declared range is enforced independently (scatter.js: radius 1-25, smoothness 0-100,
+  // seed 1-100). Three out-of-range kwargs in one call produce three warnings, each pointing at
+  // its own value rather than one shared call-site diagnostic.
+  const multi = run('gradient().scatter(radius: 0, smoothness: 200, seed: 0).write(o1)')
+  assert.deepEqual(multi.result.diagnostics.map((d) => d.code), ['S002', 'S002', 'S002'])
+  assert.ok(multi.result.diagnostics.every((d) => d.severity === 'warning'), 'every clamped arg warns only')
+  assert.deepEqual(multi.result.diagnostics.map((d) => d.location.column), [28, 43, 54], 'one location per parameter')
+  // Column N of the statement resolves to the Nth character of that line (1-based).
+  const at = (r, d) => r.line[d.location.column - 1]
+  assert.deepEqual(
+    multi.result.diagnostics.map((d) => at(multi, d)),
+    ['0', '2', '0'],
+    'each location sits on the offending literal (200 is two digits past its 2)',
+  )
+  assert.equal(multi.line.slice(42, 45), '200', 'column 43 points at the start of the smoothness literal')
+  assert.deepEqual(
+    [multi.args.radius, multi.args.smoothness, multi.args.seed],
+    [1, 100, 1],
+    'all three clamp to their own lower/upper bound',
+  )
+
+  // A duplicate keyword folds last-wins *before* the range check, so only the surviving value is
+  // validated: an in-range first copy followed by an out-of-range second copy still warns and
+  // clamps; the reverse order silently keeps the in-range value that won.
+  const warned = run('gradient().scatter(radius: 1, radius: 26).write(o1)')
+  assert.deepEqual(warned.result.diagnostics.map((d) => d.code), ['S002'], 'the surviving value is checked')
+  assert.equal(warned.result.diagnostics[0].location.column, 39, 'the diagnostic points at the second radius literal')
+  assert.equal(at(warned, warned.result.diagnostics[0]), '2', 'column 39 opens the surviving 26 literal')
+  assert.equal(warned.line.slice(38, 40), '26', 'the surviving literal is the one blamed')
+  assert.equal(warned.args.radius, 25, 'the surviving value clamps')
+
+  const folded = run('gradient().scatter(radius: 26, radius: 1).write(o1)')
+  assert.deepEqual(folded.result.diagnostics, [], 'a folded-away out-of-range value is not diagnosed')
+  assert.equal(folded.args.radius, 1, 'the last copy wins unchanged')
+
+  // The clamp is inclusive: a value a hair outside the endpoint still warns, and a fractional
+  // in-range value passes through untouched.
+  for (const [value, arg, clamped] of [[0.9999, 'radius', 1], [25.0001, 'radius', 25]]) {
+    const edge = run(`gradient().scatter(${arg}: ${value}).write(o1)`)
+    assert.deepEqual(edge.result.diagnostics.map((d) => d.code), ['S002'], `${value} is outside the range`)
+    assert.equal(edge.args[arg], clamped, `${value} clamps to ${clamped}`)
+  }
+  assert.equal(run('gradient().scatter(radius: 12.0001).write(o1)').args.radius, 12.0001, 'in-range fractions survive verbatim')
 })
