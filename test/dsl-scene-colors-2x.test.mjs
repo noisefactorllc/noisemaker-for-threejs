@@ -167,3 +167,60 @@ test('malformed colour spellings fail with parser diagnostics, never a silent st
   assert.equal(callOf(parseCall(`scene(${MIX})`)).args[0].args[3].value, 'hsl')
   assert.equal(callOf(parseCall('scene(colorMix([1, 0, 0], [0, 0, 1], 0.5, "hsv"))')).args[0].args[3].value, 'hsv')
 })
+
+test('empty array literals stay empty: no component is synthesised for a colour stop', () => {
+  // Boundary: `[]` is a legal ArrayLiteral with zero elements. The parser must
+  // not pad, default, or reject it — only the validator/runtime may complain.
+  const mix = callOf(parseCall('scene(colorMix([], [], 0.5, "hsl"))')).args[0]
+  assert.equal(mix.name, 'colorMix')
+  assert.equal(mix.args.length, 4)
+  assert.equal(mix.args[0].type, 'ArrayLiteral')
+  assert.deepEqual(mix.args[0].elements, [])
+  assert.equal(mix.args[1].type, 'ArrayLiteral')
+  assert.deepEqual(mix.args[1].elements, [])
+  assert.deepEqual([mix.args[2].value, mix.args[3].value], [0.5, 'hsl'])
+})
+
+test('colour names are case-sensitive: HSL() is an ordinary Call, not hsl()', () => {
+  // `hsl` is matched by lexeme, so an upper-case spelling must survive verbatim
+  // rather than being folded into the lower-case colour vocabulary.
+  const call = callOf(parseCall('scene(HSL(h: 0.5))')).args[0]
+  assert.equal(call.type, 'Call')
+  assert.equal(call.name, 'HSL')
+  assert.deepEqual(Object.keys(call.kwargs), ['h'])
+  assert.equal(call.kwargs.h.value, 0.5)
+})
+
+test('tabs count as one column, so kwarg locs track the number token', () => {
+  // Columns are per-character, not tab-expanded; the kwarg loc is the value's
+  // own column. Anything else would make editor diagnostics point off by 7.
+  const hsl = callOf(parseCall('scene(hsl(\th:\t0.5, s:\t0.8))')).args[0]
+  assert.deepEqual(hsl.kwargs.h.loc, { line: 3, col: 15 })
+  assert.deepEqual(hsl.kwargs.s.loc, { line: 3, col: 23 })
+})
+
+test('leading indentation and a leading block comment shift locs, not the shape', () => {
+  // Both the outer call and the nested colour call carry their own loc; a shift
+  // in the prefix must move both by the same amount and leave kwargs intact.
+  const indented = callOf(parseCall('   scene(hsl(h: 0.5))'))
+  assert.deepEqual(indented.loc, { line: 3, col: 4 })
+  assert.equal(indented.args[0].name, 'hsl')
+  assert.deepEqual(indented.args[0].loc, { line: 3, col: 10 })
+
+  const commented = callOf(parseCall('/* lead */ scene(hsl(h: 0.5))'))
+  assert.deepEqual(commented.loc, { line: 3, col: 12 })
+  assert.deepEqual(commented.args[0].loc, { line: 3, col: 18 })
+  assert.deepEqual(Object.keys(commented.args[0].kwargs), ['h'])
+})
+
+test('a .write() inside an argument position is rejected with P005', () => {
+  // Chain statements only close in statement context; a colour expression must
+  // not quietly swallow `.write(o0)` and parse as an output operation.
+  for (const call of ['scene(hsl(h: 0.5, s: 0.8, l: 0.55).write(o0))', `scene(${MIX}.write(o0))`]) {
+    const err = parseError(call)
+    assert.ok(err, `${call} must not parse`)
+    assert.equal(err.diagnostic?.code, 'P005', `${call} → ${err.diagnostic?.code}`)
+  }
+  // Control: the same write is legal at statement level.
+  assert.equal(callOf(parseCall(`scene(${HSL}).write(o0)`)).name, 'scene')
+})
