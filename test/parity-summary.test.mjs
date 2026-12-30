@@ -7,7 +7,15 @@ import { spawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { PNG } from 'pngjs'
+
+// pngjs is a devDependency of the rendered parity setup, not of a bare
+// checkout. A static import made this whole file — including the pure
+// classification tests — die with ERR_MODULE_NOT_FOUND offline, so it is
+// resolved lazily and only the compare.py round-trip test needs it.
+const { PNG } = await import('pngjs').catch((error) => {
+  if (error?.code === 'ERR_MODULE_NOT_FOUND' && /'pngjs'/.test(error.message)) return { PNG: null }
+  throw error
+})
 
 const mod = await import('../scripts/parity-summary.mjs')
 const { classify } = mod
@@ -34,7 +42,10 @@ test('a corpus compile failure fails, whichever program it is', () => {
   }
 })
 
-test('whole-port scope: 495 single-frame programs + 15 stateful + 88 corpus, disjoint, none excluded', () => {
+// The scope is derived through currentPrograms(), which reads the vendored
+// authority manifest; without vendor/ every id would look retired and the
+// counts below would be meaningless, so skip instead of failing ENOENT.
+test('whole-port scope: 495 single-frame programs + 15 stateful + 88 corpus, disjoint, none excluded', { skip: !existsSync(new URL('../vendor/noisemaker/effects/manifest.json', import.meta.url)) }, () => {
   const scope = mod.wholePortIds()
   const total = [...scope.programs, ...scope.stateful, ...scope.corpus]
   // No double count: the 15 stateful fixtures live in parity/programs and are
@@ -111,6 +122,10 @@ test('only the complete bloom frame within all bounds is deferred for visual rev
 })
 
 test('compare.py reports raw changed pixel and channel counts', (t) => {
+  if (!PNG) {
+    t.skip('pngjs is not installed (rendered parity setup installs it)')
+    return
+  }
   const python = process.env.NM_PARITY_PYTHON || (existsSync('parity/.venv/bin/python') ? 'parity/.venv/bin/python' : 'python3')
   const probe = spawnSync(python, ['-c', 'import numpy, PIL'], { encoding: 'utf8' })
   if (probe.status !== 0) {
@@ -178,6 +193,16 @@ test('routedOutcome: an excluded case and a reproduced refusal render no pixels;
   assert.equal(mod.routedOutcome(renderOutput([{ ...bloomSample, max_abs_diff: 0, mean_abs_diff: 0, ssim: 1, changed_pixels: 0, changed_rgb_channels: 0, passed: true }]), 0, 'bloom'), null)
   assert.equal(classify({ name: 'mesh', outcome: 'excluded', errLine: false }), 'excluded')
   assert.equal(classify({ name: 'solid', outcome: 'fail', errLine: true }), 'fail')
+})
+
+test('routedOutcome: a malformed or unexpected refusal record fails instead of throwing', () => {
+  const passed = '[ts] solid: REFUSAL-CHECK passed\n'
+  for (const record of ['PARITY-REFUSAL {', 'PARITY-REFUSAL null', 'PARITY-REFUSAL 3', 'PARITY-REFUSAL []']) {
+    assert.equal(mod.routedOutcome(`${record}\n${passed}`, 0, 'solid'), 'fail', record)
+  }
+  const record = 'PARITY-REFUSAL {"name":"solid","revision":{"from":0,"to":9},"report":[],"codes":["S002"]}'
+  assert.equal(mod.routedOutcome(`${record}\n${record}\n${passed}`, 0, 'solid'), 'fail')
+  assert.equal(mod.routedOutcome(`PARITY-REFUSAL {"name":"other"}\n${passed}`, 0, 'solid'), 'fail')
 })
 
 // Authority coverage audit: a renderable manifest program with no parity case

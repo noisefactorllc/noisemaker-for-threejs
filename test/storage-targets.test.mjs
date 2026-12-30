@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { createReadStream } from 'node:fs'
+import { createReadStream, existsSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { extname, resolve, sep } from 'node:path'
@@ -65,7 +65,23 @@ async function serve(request, response) {
   createReadStream(path).pipe(response)
 }
 
-test('storage-only passes render their declared targets through the reference and Three.js', { timeout: 90000 }, async t => {
+// The rendered cases need the fetched reference engine (vendor/noisemaker,
+// gitignored, never committed) and the three peer dependency; neither is
+// resolvable in a bare offline checkout, where the page's dynamic imports
+// would fail with "Failed to fetch dynamically imported module". Skip there
+// with one message naming what is absent, and keep every assertion unchanged
+// when both are present.
+const prerequisites = [
+  !existsSync(new URL('../vendor/noisemaker/noisemaker-shaders-reference.esm.js', import.meta.url)) &&
+    'vendor/noisemaker is not fetched (run: bash vendor/fetch.sh)',
+  !existsSync(new URL('../node_modules/three/build/three.module.js', import.meta.url)) &&
+    'three is not installed (npm install resolves the peer dependency)',
+].filter(Boolean).join('; ')
+
+test('storage-only passes render their declared targets through the reference and Three.js', {
+  timeout: 90000,
+  skip: prerequisites || false,
+}, async t => {
   const { server, port } = await startLoopbackServer(() => createServer((req, res) => {
     serve(req, res).catch(error => res.destroy(error))
   }))

@@ -246,7 +246,11 @@ export function routedOutcome(out, status, name) {
   if (lines.some((l) => l.startsWith(`[ts] ${name}: EXCLUDED-EXPERIMENTAL `))) return status === 0 ? 'excluded' : 'fail'
   if (lines.includes(`[ts] ${name}: REFUSAL-CHECK passed`)) {
     const records = lines.filter((l) => l.startsWith('PARITY-REFUSAL '))
-    return status === 0 && records.length === 1 && JSON.parse(records[0].slice('PARITY-REFUSAL '.length)).name === name ? 'refusal' : 'fail'
+    // A missing, truncated or non-object record cannot name this case, so it is
+    // a failed refusal check rather than a parse crash that aborts the run.
+    let record = null
+    try { record = JSON.parse(records[0].slice('PARITY-REFUSAL '.length)) } catch { /* unparseable record: not a refusal */ }
+    return status === 0 && records.length === 1 && record?.name === name ? 'refusal' : 'fail'
   }
   return null
 }
