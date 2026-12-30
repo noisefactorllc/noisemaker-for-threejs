@@ -130,6 +130,89 @@ test('nested literal for a scalar-array parameter reports S002 per element', asy
   assert.deepEqual(stepArgs(result, 'synth.solid').color, [0, 0])
 })
 
+test('a whitespace- or comment-only literal is empty rather than malformed', async () => {
+  for (const literal of ['[ ]', '[\t]', '[\n]', '[\n  \n]', '[/* only */]', '[ /* a */ /* b */ ]']) {
+    const ast = await parse(`solid(color: ${literal})`)
+    const arg = firstArgChain(ast).kwargs.color
+    assert.equal(arg.type, 'ArrayLiteral', literal)
+    assert.deepEqual(arg.elements, [], `${literal} has no elements`)
+
+    const result = await compile(`solid(color: ${literal})`)
+    assert.deepEqual(codes(result), [], `no diagnostics for ${literal}`)
+    assert.deepEqual(stepArgs(result, 'synth.solid').color, [], `${literal} compiles empty`)
+  }
+})
+
+test('duplicate keyword array arguments fold to the last literal', async () => {
+  const result = await compile('solid(color: [1, 2], color: [3])')
+  assert.deepEqual(codes(result), [])
+  assert.deepEqual(stepArgs(result, 'synth.solid').color, [3])
+
+  const sameLine = await compile('solid(color: [], color: [0.25, 0.75])')
+  assert.deepEqual(codes(sameLine), [])
+  assert.deepEqual(stepArgs(sameLine, 'synth.solid').color, [0.25, 0.75])
+})
+
+test('an empty nested literal contributes a zero placeholder in place', async () => {
+  const trailing = await compile('solid(color: [[], 1])')
+  assert.deepEqual(codes(trailing), ['S002'])
+  assert.match(trailing.diagnostics[0].message, /Array element must be a number for 'color' in solid\(\)/)
+  assert.deepEqual(stepArgs(trailing, 'synth.solid').color, [0, 1], 'the number keeps index 1')
+
+  const leading = await compile('solid(color: [1, []])')
+  assert.deepEqual(codes(leading), ['S002'])
+  assert.deepEqual(stepArgs(leading, 'synth.solid').color, [1, 0])
+
+  const both = await compile('solid(color: [[], []])')
+  assert.deepEqual(codes(both), ['S002', 'S002'])
+  assert.deepEqual(stepArgs(both, 'synth.solid').color, [0, 0])
+  assert.deepEqual(both.diagnostics.map((d) => d.location), [
+    { line: 3, column: 15 },
+    { line: 3, column: 19 },
+  ])
+})
+
+test('every non-numeric element kind reports S002 with a zero placeholder', async () => {
+  const result = await compile("solid(color: [true, 'x', o0])")
+  assert.deepEqual(codes(result), ['S002', 'S002', 'S002'])
+  for (const d of result.diagnostics) {
+    assert.equal(d.message, "Array element must be a number for 'color' in solid()")
+  }
+  assert.deepEqual(stepArgs(result, 'synth.solid').color, [0, 0, 0])
+})
+
+test('a non-finite negative element reports once and falls back to the default', async () => {
+  const result = await compile('solid(color: [1, -1/0])')
+  assert.deepEqual(codes(result), ['S002'])
+  assert.match(
+    result.diagnostics[0].message,
+    /Argument out of range for 'color' in solid\(\) \(got -Infinity, requires a finite number\)/,
+  )
+  assert.deepEqual(stepArgs(result, 'synth.solid').color, [0.5, 0.5, 0.5], 'whole value falls back')
+})
+
+test('a second closing bracket or a stray separator after a literal is rejected', async () => {
+  const cases = [
+    // [chain, expected exact diagnostic message, line, column, expected code]
+    ['solid(color: []]', "Expect ')' at line 3 col 16", 3, 16, 'P002'],
+    ['solid(color: [1, 2,,])', 'Unexpected token COMMA at line 3 col 20', 3, 20, 'P001'],
+    ['solid(color: [;])', 'Unexpected token SEMICOLON at line 3 col 15', 3, 15, 'P001'],
+    ['solid(color: [1; 2])', "Expected ']' at line 3 col 16", 3, 16, 'P001'],
+  ]
+  for (const [chain, message, line, column, code] of cases) {
+    await assert.rejects(
+      () => compile(chain),
+      (error) => {
+        assert.equal(error.name, 'SyntaxError', `${chain} throws a SyntaxError`)
+        assert.equal(error.diagnostic?.code, code, chain)
+        assert.equal(error.message, message, chain)
+        assert.deepEqual(error.diagnostic?.location, { line, column }, chain)
+        return true
+      },
+    )
+  }
+})
+
 test('trailing comma inside an array literal is accepted', async () => {
   for (const literal of ['[1, 2,]', '[1, 2, ]', '[1,]']) {
     const result = await compile(`solid(color: ${literal})`)
