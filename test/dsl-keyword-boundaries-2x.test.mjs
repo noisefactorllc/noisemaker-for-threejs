@@ -107,6 +107,100 @@ test('keywords and prefixed identifiers keep distinct types in a mixed stream', 
       ['LET', 'let'], ['IDENT', 'let_1'], ['RETURN', 'return'], ['IDENT', 'returnVal']])
 })
 
+test('a keyword token spans exactly its own code units and stops at the boundary', () => {
+  // Maximal munch must end on the last identifier char: never one code unit short
+  // (which would split `letx`) and never one past it (which would eat the next token).
+  const separators = ['{', '}', '(', ')', ',', ':', '.', ';', '=', '+', '-', '*', '/', '[', ']']
+  for (const [lexeme, type] of KEYWORDS) {
+    const [tok, eof] = core.lex(lexeme)
+    assert.deepEqual(tok.position, { line: 1, column: 1, start: 0, end: lexeme.length }, `${lexeme} span`)
+    assert.equal(eof.type, 'EOF')
+    assert.equal(eof.position.start, lexeme.length, `${lexeme} EOF start`)
+    for (const sep of separators) {
+      const [head, next] = core.lex(`${lexeme}${sep}x`)
+      assert.deepEqual([head.type, head.lexeme, head.position.end], [type, lexeme, lexeme.length], `${lexeme}${sep}x head`)
+      assert.deepEqual([next.lexeme, next.position.start, next.col], [sep, lexeme.length, lexeme.length + 1], `${lexeme}${sep}x next`)
+    }
+  }
+})
+
+test('non-ASCII neighbours are L001 at the offending code unit, never an IDENT tail', () => {
+  // §1.4 parity hazard: `isLetter` is ASCII-only, so a Unicode letter directly
+  // after a keyword is "anything else", not part of a longer identifier.
+  const cases = [['let\u00e9', 3], ['true\u00fc', 4], ['l\u0435t', 1], ['tr\u03c5e', 2], ['\uff4c\uff45\uff54', 0], ['if\u043b', 2]]
+  for (const [src, index] of cases) {
+    assert.throws(() => core.lex(src), err => {
+      assert.equal(err.diagnostic.code, 'L001', src)
+      assert.deepEqual(err.diagnostic.location, { line: 1, column: index + 1 }, src)
+      assert.deepEqual(err.diagnostic.span, { start: index, end: index + 1 }, src)
+      return true
+    }, `expected L001 for ${JSON.stringify(src)}`)
+  }
+  // A Unicode letter cannot start an identifier either.
+  for (const src of ['\u00e9', '\u0435', '\uff45']) {
+    assert.throws(() => core.lex(src), /Unexpected character/, JSON.stringify(src))
+  }
+})
+
+test('empty and whitespace-only sources lex to one zero-width EOF at 1:1', () => {
+  assert.deepEqual(tokens(''), [['EOF', '']])
+  const [eof] = core.lex('')
+  assert.deepEqual([eof.lexeme, eof.line, eof.col, eof.position], ['', 1, 1, { line: 1, column: 1, start: 0, end: 0 }])
+  // Rule 1: space, \t and \r are plain whitespace — only \n advances the line.
+  for (const blank of [' ', '\t', '\r', ' \t\r']) {
+    const stream = core.lex(blank)
+    assert.deepEqual(stream.map(t => t.type), ['EOF'], JSON.stringify(blank))
+    assert.deepEqual([stream[0].line, stream[0].col], [1, blank.length + 1], JSON.stringify(blank))
+  }
+  assert.deepEqual(core.lex('let\r').map(t => [t.type, t.line, t.col]),
+    [['LET', 1, 1], ['EOF', 1, 5]])
+})
+
+test('Object.prototype member names are IDENT and bind as ordinary names', () => {
+  // The keyword lookup must be an own-key test: these names are real identifiers,
+  // and a prototype lookup would also poison the let-binding environment.
+  for (const name of ['constructor', 'toString', 'hasOwnProperty', 'valueOf', '__proto__', 'prototype']) {
+    assert.deepEqual(body(name), [['IDENT', name]], `${name} must be IDENT`)
+    const src = ['search synth', `let ${name} = 33`, `noise(loopScale: ${name}).write(o0)`].join('\n')
+    const result = core.compile(src)
+    assert.deepEqual(result.diagnostics ?? [], [], name)
+    const step = result.plans[0].chain.find(s => s.op === 'synth.noise')
+    assert.equal(step.args.loopScale._varRef, name, `${name} varRef`)
+    assert.equal(step.args.loopScale.value, 33, `${name} must resolve to its own binding, not a prototype member`)
+  }
+})
+
+test('identifiers built on a keyword’s trailing digits stay whole', () => {
+  // `write3d` is the only keyword ending in a digit, so `write3…` is the case a
+  // prefix-only boundary check would wrongly split.
+  for (const lexeme of ['write3', 'write33d', 'write3d2', 'write_3d']) {
+    const stream = core.lex(lexeme)
+    assert.deepEqual(stream.map(t => [t.type, t.lexeme]), [['IDENT', lexeme], ['EOF', '']], lexeme)
+  }
+})
+
+test('mixed-case flips of every keyword are IDENT whatever letters are flipped', () => {
+  for (const [lexeme] of KEYWORDS) {
+    const chars = [...lexeme]
+    const variants = [...new Set([
+      chars.map((c, i) => (i % 2 === 1 ? c.toUpperCase() : c)).join(''),
+      chars.slice(0, -1).join('') + chars[chars.length - 1].toUpperCase(),
+      chars[0].toUpperCase() + chars.slice(1).join(''),
+    ])].filter(v => v !== lexeme)
+    assert.ok(variants.length > 0, `${lexeme} needs at least one off-cased spelling`)
+    for (const variant of variants) {
+      assert.deepEqual(body(variant), [['IDENT', variant]], `${variant} must be IDENT, not a keyword`)
+    }
+  }
+})
+
+test('a keyword stays a keyword inside a dotted member path, and only the enum lookup rejects it', () => {
+  assert.deepEqual(body('noise.true'), [['IDENT', 'noise'], ['DOT', '.'], ['TRUE', 'true']])
+  const result = core.compile(['search synth', 'noise(loopScale: noise.true).write(o0)'].join('\n'))
+  // The lexer boundary does not split `noise.true`; the failure is a resolver diagnostic.
+  assert.deepEqual(result.diagnostics.map(d => [d.code, d.identifier]), [['S001', 'noise.true']])
+})
+
 test('a prefixed identifier is usable as a let name and keeps its lexeme in the plan', () => {
   const src = ['search synth', 'let trueValue = 33', 'noise(loopScale: trueValue).write(o0)'].join('\n')
   const result = core.compile(src)
