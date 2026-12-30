@@ -47,8 +47,12 @@ export class NoisemakerCanvas {
     this._frameCount = 0
     this._contextRecoveryTimer = null
     this._compileQueue = null
-    this._onContextLost = opts.onContextLost
-    this._onContextRestored = opts.onContextRestored
+    // The context handlers run inside a DOM event dispatch and are called by
+    // name below: a non-function option (`onContextLost: true`) would throw an
+    // uncaught TypeError mid-dispatch and skip the recovery schedule beneath it,
+    // leaving a lost context permanently unrecovered. Only functions are callbacks.
+    this._onContextLost = typeof opts.onContextLost === 'function' ? opts.onContextLost : null
+    this._onContextRestored = typeof opts.onContextRestored === 'function' ? opts.onContextRestored : null
     this._legacyShadersOrigin = opts.legacyShadersOrigin ?? null
     this._legacyShadersProvider = opts.legacyShadersProvider ?? null
     this._legacyEditions = new Map()
@@ -375,7 +379,13 @@ export class NoisemakerCanvas {
 
   /** Render a single frame at normalized time t (0..1). */
   renderFrame(t = 0, presentationTimestamp) {
-    this.pipeline.render(t, presentationTimestamp)
+    // Hosts drive this from an animation loop that outlives the pipeline: before
+    // compile() or after dispose() there is nothing to draw into.
+    if (!this.pipeline) return
+    // A NaN/Infinity time from a stalled clock would stick in the program's
+    // uniforms; a non-number is not a time at all. Draw at t=0 instead.
+    const time = typeof t === 'number' && Number.isFinite(t) ? t : 0
+    this.pipeline.render(time, presentationTimestamp)
     // Count a frame only after a successful draw: a thrown draw must not
     // consume the first-frame loss protection.
     this._frameCount++
@@ -383,14 +393,27 @@ export class NoisemakerCanvas {
 
   /** Render `frames` deterministic frames at a pinned time (matches golden settle=8). */
   renderFrames(t = 0.25, frames = 8) {
-    for (let i = 0; i < frames; i++) {
-      this.pipeline.render(t)
+    if (!this.pipeline) return
+    // A non-number or non-finite count (Infinity from a bad division, a string)
+    // would spin this loop without end or never run it. Only whole frames count.
+    const count = typeof frames === 'number' && Number.isFinite(frames) ? Math.max(0, Math.floor(frames)) : 0
+    const time = typeof t === 'number' && Number.isFinite(t) ? t : 0
+    for (let i = 0; i < count; i++) {
+      this.pipeline.render(time)
       this._frameCount++
     }
   }
 
   /** Read back the presented render surface as linear float {width,height,data}. */
   readPixels() {
+    if (!this.pipeline) {
+      throw new Error('NoisemakerCanvas has no active pipeline; compile before reading pixels')
+    }
+    // A backend without readback support would fail as a bare "is not a
+    // function" on an internal object; name the capability instead.
+    if (typeof this.pipeline.backend?.readPixels !== 'function') {
+      throw new Error('NoisemakerCanvas backend cannot read pixels: it exposes no readPixels()')
+    }
     return this.pipeline.backend.readPixels()
   }
 
