@@ -238,3 +238,140 @@ test('malformed echo kwargs fail with the parser diagnostics, not silent strings
   const empty = parseCall(c, 'echo()')
   assert.deepEqual([empty.kwargs ?? {}, empty.args], [{}, []])
 })
+
+test('numeric kwarg literals: leading dot and unary sign fold, exponent and trailing dot do not', { skip }, async () => {
+  const c = await boot()
+  // §1.4 rule 17: digits, optional '.' + digits; no exponent, no hex, sign handled by unary.
+  const dotted = parseCall(c, 'echo(step: .5)')
+  assert.deepEqual([dotted.kwargs.step.type, dotted.kwargs.step.value], ['Number', 0.5])
+  assert.deepEqual(dotted.kwargs.step.loc, { line: 3, col: 12 })
+
+  const signed = parseCall(c, 'echo(step: -0.05)')
+  assert.deepEqual([signed.kwargs.step.type, signed.kwargs.step.value], ['Number', -0.05])
+  assert.deepEqual(signed.kwargs.step.loc, { line: 3, col: 13 })
+
+  for (const call of ['echo(copies: 1e3)', 'echo(copies: 6.)', 'echo(copies: 0x10)']) {
+    const diag = parseDiagnostic(c, call)
+    assert.ok(diag, `${call} must not silently parse`)
+    assert.equal(diag.code, 'P002', `${call} → ${diag.code} ${diag.message}`)
+    assert.equal(diag.stage, 'parser')
+  }
+  // A tab is one column, exactly like a single space.
+  assert.deepEqual(parseDiagnostic(c, 'echo(copies:\t1e3)').location, { line: 3, column: 15 })
+})
+
+test('constant folding yields one Number at the value start; 1 / 0 stays Infinity; string math is P001', { skip }, async () => {
+  const c = await boot()
+  const sum = parseCall(c, 'echo(step: 1 + 2)')
+  assert.deepEqual([sum.kwargs.step.type, sum.kwargs.step.value], ['Number', 3])
+  assert.deepEqual(sum.kwargs.step.loc, { line: 3, col: 12 })
+
+  const grouped = parseCall(c, 'echo(copies: (2 + 4) * 1)')
+  assert.deepEqual([grouped.kwargs.copies.value, grouped.kwargs.copies.loc], [6, { line: 3, col: 15 }])
+
+  const byZero = parseCall(c, 'echo(step: 1 / 0)')
+  assert.equal(byZero.kwargs.step.type, 'Number')
+  assert.equal(byZero.kwargs.step.value, Infinity)
+
+  const strMath = parseDiagnostic(c, 'echo(boundary: "wrap" + "x")')
+  assert.equal(strMath.code, 'P001')
+  assert.match(strMath.message, /Expected number/)
+  assert.deepEqual(strMath.location, { line: 3, column: 16 })
+})
+
+test('a kwarg name must be a plain IDENT immediately followed by its colon', { skip }, async () => {
+  const c = await boot()
+  const reserved = parseDiagnostic(c, 'echo(let: 3)')
+  assert.equal(reserved.code, 'P001')
+  assert.match(reserved.message, /Unexpected token LET/)
+  assert.deepEqual(reserved.location, { line: 3, column: 6 })
+  assert.equal(parseDiagnostic(c, 'echo(if: 1)').code, 'P001')
+
+  // A comment may precede the pair, but not sit between name and colon.
+  assert.equal(parseDiagnostic(c, 'echo(copies /*c*/ : 6)').code, 'P002')
+
+  // Missing comma between two kwargs is a hard parse error, not a silent merge.
+  const noComma = parseDiagnostic(c, 'echo(copies: 6 step: 0.05)')
+  assert.equal(noComma.code, 'P002')
+  assert.deepEqual(noComma.location, { line: 3, column: 16 })
+
+  // Non-reserved identifiers, including real parameter names, are ordinary names.
+  assert.deepEqual(Object.keys(parseCall(c, 'echo(std: 1)').kwargs), ['std'])
+})
+
+test('truncated echo(...) input never parses silently', { skip }, async () => {
+  const c = await boot()
+  for (const [call, code] of [
+    ['echo(copies: 6', 'P002'],
+    ['echo(copies: 6,', 'P007'],
+    ['echo(', 'P001'],
+    ['echo(opacity: [1, 0.1', 'P001'],
+  ]) {
+    const diag = parseDiagnostic(c, call)
+    assert.ok(diag, `${call} must not parse`)
+    assert.equal(diag.code, code, `${call} → ${diag.code} ${diag.message}`)
+    assert.equal(diag.stage, 'parser', call)
+  }
+})
+
+test('kwarg names are case-sensitive and cannot reach the object prototype', { skip }, async () => {
+  const c = await boot()
+  const both = parseCall(c, 'echo(Copies: 6, copies: 4)')
+  assert.deepEqual(Object.keys(both.kwargs), ['Copies', 'copies'])
+  assert.deepEqual([both.kwargs.Copies.value, both.kwargs.copies.value], [6, 4])
+
+  const proto = parseCall(c, 'echo(__proto__: 1, constructor: 2, copies: 3)')
+  assert.deepEqual(Object.keys(proto.kwargs), ['__proto__', 'constructor', 'copies'])
+  assert.equal(proto.kwargs.__proto__.type, 'Number')
+  assert.equal(proto.kwargs.__proto__.value, 1)
+  assert.ok(Object.prototype.hasOwnProperty.call(proto.kwargs, '__proto__'))
+  assert.equal(Object.getPrototypeOf(proto.kwargs), Object.prototype)
+  assert.equal(({}).copies, undefined)
+})
+
+test('comments inside kwargs do not shift keys, values or locations', { skip }, async () => {
+  const c = await boot()
+  const block = parseCall(c, 'echo(copies: 6, /*c*/ step: 0.05)')
+  assert.deepEqual(Object.keys(block.kwargs), ['copies', 'step'])
+  assert.deepEqual([block.kwargs.step.value, block.kwargs.step.loc], [0.05, { line: 3, col: 29 }])
+
+  // A trailing line comment inside the parens still closes the call.
+  const trailing = parseCall(c, 'echo(copies: 6 // c)\n)')
+  assert.deepEqual(Object.keys(trailing.kwargs), ['copies'])
+  assert.equal(trailing.kwargs.copies.value, 6)
+
+  // Comment-only argument list is an empty call, not a positional or a kwarg.
+  const only = parseCall(c, 'echo(// only a comment\n)')
+  assert.deepEqual(only.args, [])
+  assert.equal(only.kwargs, undefined)
+})
+
+test('array kwargs: empty, nested and trailing-comma literals keep their shape', { skip }, async () => {
+  const c = await boot()
+  const empty = parseCall(c, 'echo(opacity: [])').kwargs.opacity
+  assert.equal(empty.type, 'ArrayLiteral')
+  assert.deepEqual(empty.elements, [])
+
+  const nested = parseCall(c, 'echo(curve: [[1], [2, 3]])').kwargs.curve
+  assert.equal(nested.type, 'ArrayLiteral')
+  assert.deepEqual(nested.elements.map((n) => [n.type, n.elements.length]), [
+    ['ArrayLiteral', 1],
+    ['ArrayLiteral', 2],
+  ])
+  assert.deepEqual(nested.elements[1].elements.map((n) => n.value), [2, 3])
+
+  const trailing = parseCall(c, 'echo(opacity: [1, 0.1,])').kwargs.opacity
+  assert.deepEqual(trailing.elements.map((n) => n.value), [1, 0.1])
+  const negative = parseCall(c, 'echo(opacity: [-1])').kwargs.opacity
+  assert.deepEqual([negative.elements[0].type, negative.elements[0].value], ['Number', -1])
+})
+
+test('string kwargs keep raw, undecoded escapes (§1.4 rule 16)', { skip }, async () => {
+  const c = await boot()
+  const escaped = parseCall(c, 'echo(mesh: "a\\"b")').kwargs.mesh
+  assert.equal(escaped.type, 'String')
+  assert.equal(escaped.value, 'a\\"b')
+  assert.equal(escaped.value.length, 4)
+  // The other quote character needs no escape and survives verbatim.
+  assert.equal(parseCall(c, "echo(mesh: \"'\")").kwargs.mesh.value, "'")
+})
