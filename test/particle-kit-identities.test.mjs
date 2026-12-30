@@ -139,3 +139,171 @@ test('unlabelled pointsEmit: life and pointsRender read the same node-scoped xyz
   assert.equal(graph.elementKeys, undefined, 'no element scope without a label')
   assertOwnership(graph, 'global_xyz_node_1', 'global_vel_node_1', 'global_rgba_node_1', 'unlabelled')
 })
+
+// --- Edge cases: identity preservation at the boundaries of the element scope. ---
+
+// Every distinct xyz identity some pass writes (emit and life both republish their own surface).
+const stateIdentities = graph => [...new Set(graph.passes
+  .filter(pass => pass.outputs && pass.outputs.outXYZ)
+  .map(pass => pass.outputs.outXYZ))]
+
+test('two labelled pointsEmit elements in one chain keep separate identities, nearest wins', async () => {
+  const graph = await compile('noise().pointsEmit(_id: "a").life().pointsEmit(_id: "b").life().pointsRender().write(o0)')
+  const a = 'id_a@render.pointsEmit'
+  const b = 'id_b@render.pointsEmit'
+
+  assert.deepEqual(Object.keys(graph.elementKeys).sort(), ['a', 'b'])
+  assert.equal(graph.elementKeys.a.state.global_xyz, `global_xyz_${a}`)
+  assert.equal(graph.elementKeys.a.state.global_vel, `global_vel_${a}`)
+  assert.equal(graph.elementKeys.b.state.global_xyz, `global_xyz_${b}`)
+  assert.equal(graph.elementKeys.b.state.global_vel, `global_vel_${b}`)
+  assert.notEqual(graph.elementKeys.a.state.global_xyz, graph.elementKeys.b.state.global_xyz)
+  assert.notEqual(graph.elementKeys.a.state.global_vel, graph.elementKeys.b.state.global_vel)
+  assert.notEqual(graph.elementKeys.a.state.global_rgba, graph.elementKeys.b.state.global_rgba)
+
+  // Each emit's read identity equals its own write identity, so neither steals the other's state.
+  const emits = graph.passes.filter(pass => pass.effectFunc === 'pointsEmit' && pass.outputs.outXYZ)
+  assert.equal(emits.length, 2, 'two state-owning emit passes')
+  for (const pass of emits) {
+    assert.equal(pass.inputs.xyzTex, pass.outputs.outXYZ)
+    assert.equal(pass.inputs.velTex, pass.outputs.outVel)
+    assert.equal(pass.inputs.rgbaTex, pass.outputs.outRGBA)
+  }
+
+  // The first life drives element a; the second life and every deposit reader drive element b.
+  const lives = graph.passes.filter(pass => pass.effectFunc === 'life' && pass.name === 'agent')
+  assert.equal(lives.length, 2, 'two life agent passes')
+  assert.equal(lives[0].outputs.outXYZ, `global_xyz_${a}`)
+  assert.equal(lives[1].outputs.outXYZ, `global_xyz_${b}`)
+  for (const pass of graph.passes.filter(pass => pass.effectFunc === 'pointsRender' && pass.inputs.xyzTex)) {
+    assert.equal(pass.inputs.xyzTex, `global_xyz_${b}`, `pointsRender ${pass.name} reads the live emitter`)
+    assert.equal(pass.inputs.rgbaTex, `global_rgba_${b}`, `pointsRender ${pass.name} rgba`)
+  }
+  assert.deepEqual(stateIdentities(graph), [`global_xyz_${a}`, `global_xyz_${b}`], 'exactly two xyz producers')
+})
+
+test('a labelled pointsRender scopes only its trail surface, never the agent state', async () => {
+  const graph = await compile('noise().pointsEmit(_id: "e").life().pointsRender(_id: "r").write(o0)')
+  const agent = 'id_e@render.pointsEmit'
+  const trail = 'global_points_trail_id_r@render.pointsRender'
+
+  assert.deepEqual(Object.keys(graph.elementKeys).sort(), ['e', 'r'])
+  assert.deepEqual(graph.elementKeys.r, {
+    op: 'render.pointsRender',
+    key: 'id_r@render.pointsRender',
+    state: { global_points_trail: trail },
+  })
+  // The render label must not leak into the emitter's state scope.
+  for (const value of Object.values(graph.elementKeys.r.state)) {
+    assert.ok(!value.includes(agent), `${value} must not take the emitter scope`)
+  }
+
+  const render = graph.passes.filter(pass => pass.effectFunc === 'pointsRender')
+  const deposits = render.filter(pass => pass.inputs.xyzTex)
+  assert.equal(deposits.length, 3)
+  for (const pass of deposits) assert.equal(pass.inputs.xyzTex, `global_xyz_${agent}`)
+  // Every pass that names the trail names the labelled trail.
+  const trails = render.flatMap(pass => Object.values(pass.inputs).filter(v => typeof v === 'string' && v.includes('points_trail')))
+  assert.ok(trails.length >= 2, 'trail surface is referenced')
+  for (const value of trails) assert.equal(value, trail)
+})
+
+test('element ids are case sensitive and preserved verbatim at the length boundary', async () => {
+  const lower = await compile('noise().pointsEmit(_id: "emit").life().pointsRender().write(o0)')
+  const upper = await compile('noise().pointsEmit(_id: "Emit").life().pointsRender().write(o0)')
+  assert.equal(lower.elementKeys.emit.key, 'id_emit@render.pointsEmit')
+  assert.equal(upper.elementKeys.Emit.key, 'id_Emit@render.pointsEmit')
+  assert.deepEqual(Object.keys(lower.elementKeys), ['emit'])
+  assert.deepEqual(Object.keys(upper.elementKeys), ['Emit'])
+
+  // 62 characters: longest id exercised end to end, never truncated or re-encoded.
+  const long = `A_${'b'.repeat(60)}`
+  assert.equal(long.length, 62)
+  const graph = await compile(`noise().pointsEmit(_id: "${long}").life().pointsRender().write(o0)`)
+  const key = `id_${long}@render.pointsEmit`
+  assert.deepEqual(Object.keys(graph.elementKeys), [long])
+  assert.equal(graph.elementKeys[long].key, key)
+  assertOwnership(graph, `global_xyz_${key}`, `global_vel_${key}`, `global_rgba_${key}`, 'long-id')
+})
+
+test('malformed element ids are rejected instead of silently scoped', async () => {
+  const core = await boot()
+  for (const id of ['', '_x', '1a', 'a b', 'a-b', 'a.b']) {
+    assert.throws(
+      () => core.compileGraph(
+        ['search synth, points, render', `noise().pointsEmit(_id: "${id}").pointsRender().write(o0)`, 'render(o0)'].join('\n'),
+      ),
+      error => {
+        assert.equal(error.code, 'ERR_COMPILATION_FAILED', `${JSON.stringify(id)} code`)
+        const [first] = error.diagnostics
+        assert.equal(first.code, 'S001', `${JSON.stringify(id)} diagnostic code`)
+        assert.equal(first.severity, 'error')
+        assert.match(first.message, /^_id: takes a string literal/, `${JSON.stringify(id)} message`)
+        if (id !== '') assert.equal(first.identifier, id, `${JSON.stringify(id)} is echoed verbatim`)
+        return true
+      },
+      `${JSON.stringify(id)} must not compile`,
+    )
+  }
+})
+
+test('a duplicate _id keeps one emitter identity for every reader', async () => {
+  const graph = await compile('noise().pointsEmit(_id: "s").life(_id: "s").pointsRender().write(o0)')
+  const key = 'id_s@render.pointsEmit'
+
+  // Only the first claimant owns a key entry; the colliding element must not fork the state.
+  assert.deepEqual(Object.keys(graph.elementKeys), ['s'])
+  const readers = graph.passes.filter(pass => pass.inputs.xyzTex)
+  assert.ok(readers.length >= 5, 'emit, life and the three deposits all read xyz')
+  for (const pass of readers) {
+    assert.equal(pass.inputs.xyzTex, `global_xyz_${key}`, `${pass.effectFunc}/${pass.name} xyz`)
+    assert.equal(pass.inputs.rgbaTex, `global_rgba_${key}`, `${pass.effectFunc}/${pass.name} rgba`)
+  }
+  // Life's private state stays chain scoped even when life shares the emitter's label.
+  const life = one(graph, 'life', 'agent')
+  assert.equal(life.inputs.dataTex, 'global_life_data_chain_0')
+  assert.equal(life.outputs.outData, 'global_life_data_chain_0')
+})
+
+test('an emitter placed after life keeps the two state scopes disjoint', async () => {
+  const graph = await compile('noise().life().pointsEmit().pointsRender().write(o0)')
+  const life = one(graph, 'life', 'agent')
+  const emit = one(graph, 'pointsEmit', 'init')
+
+  assert.equal(graph.elementKeys, undefined, 'no label, no element scope')
+  // Life initialises its own chain-scoped state before any emit exists...
+  assert.equal(life.inputs.xyzTex, 'global_xyz_chain_0')
+  assert.equal(life.outputs.outXYZ, 'global_xyz_chain_0')
+  // ...and the later emit owns a node-scoped state the deposits read.
+  assert.equal(emit.outputs.outXYZ, 'global_xyz_node_2')
+  assert.equal(emit.inputs.xyzTex, emit.outputs.outXYZ)
+  assert.notEqual(emit.outputs.outXYZ, life.outputs.outXYZ)
+  for (const pass of graph.passes.filter(p => p.effectFunc === 'pointsRender' && p.inputs.xyzTex)) {
+    assert.equal(pass.inputs.xyzTex, emit.outputs.outXYZ, `${pass.name} reads the emitter, not life`)
+  }
+})
+
+test('pointsRender without an emitter still names one consistent xyz/rgba surface', async () => {
+  const graph = await compile('noise().pointsRender().write(o0)')
+  assert.equal(graph.elementKeys, undefined)
+  assert.equal(graph.passes.filter(pass => pass.outputs && pass.outputs.outXYZ).length, 0, 'no state producer')
+  const readers = graph.passes.filter(pass => pass.effectFunc === 'pointsRender' && pass.inputs.xyzTex)
+  assert.equal(readers.length, 3, 'pointsRender xyz readers')
+  for (const pass of readers) {
+    assert.equal(pass.inputs.xyzTex, 'global_xyz_chain_0', `${pass.name} xyz`)
+    assert.equal(pass.inputs.rgbaTex, 'global_rgba_chain_0', `${pass.name} rgba`)
+  }
+})
+
+test('compiling an unlabelled graph after a labelled one leaks no element scope', async () => {
+  const labelled = await compile('noise().pointsEmit(_id: "leak").life().pointsRender().write(o0)')
+  assert.deepEqual(Object.keys(labelled.elementKeys), ['leak'])
+  const plain = await compile('noise().pointsEmit().life().pointsRender().write(o0)')
+  assert.equal(plain.elementKeys, undefined, 'no element scope without a label')
+  const leaked = plain.passes.flatMap(pass => [
+    ...Object.values(pass.inputs || {}),
+    ...Object.values(pass.outputs || {}),
+  ]).filter(value => typeof value === 'string' && value.includes('id_leak'))
+  assert.deepEqual(leaked, [], 'no state surface carries the previous compile\'s label')
+  assertOwnership(plain, 'global_xyz_node_1', 'global_vel_node_1', 'global_rgba_node_1', 'unlabelled')
+})
