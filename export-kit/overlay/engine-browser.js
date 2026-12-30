@@ -37,21 +37,44 @@ async function ensureBooted () {
 async function getManifest () {
   if (!_manifest) {
     const url = new URL('manifest.json', EFFECTS_BASE).href
-    const res = await fetch(url)
+    let res
+    try {
+      res = await fetch(url)
+    } catch (err) {
+      // A refused/dropped connection surfaces as a bare "fetch failed" that names
+      // neither the resource nor the loader; attribute it to the manifest URL.
+      throw new Error(`effects manifest fetch failed: ${url} (${err?.message || err})`)
+    }
     // A missing or failed manifest would otherwise degrade to empty effect
     // coverage with no visible cause (every loadEffects call becomes a no-op).
     if (!res.ok) throw new Error(`effects manifest fetch failed: ${res.status} ${url}`)
     // JSON.parse rejects a leading U+FEFF, which manifests exported by
     // BOM-emitting tools carry; strip it before parsing rather than letting
     // the whole effect registry silently empty out.
-    _manifest = JSON.parse(stripBom(await res.text()))
+    let parsed
+    try {
+      parsed = JSON.parse(stripBom(await res.text()))
+    } catch (err) {
+      // A manifest served as an HTML error page parses to a bare SyntaxError that names
+      // neither the resource nor the call site; attach the URL so the failure is attributable.
+      throw new Error(`effects manifest is not valid JSON: ${url} (${err?.message || err})`)
+    }
+    // `null`/`"maintenance"`/`[]` parse fine and would then be cached as a truthy-or-falsy
+    // manifest: `null` re-fetches on every lookup, and any other JSON value reaches the
+    // extractor as a non-record. Reject the shape instead of caching it.
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error(`effects manifest is not a JSON object: ${url}`)
+    }
+    _manifest = parsed
   }
   return _manifest
 }
 
 // Register exactly the effects a DSL program needs (by mini-bundle import). Idempotent.
 export async function loadEffectsForDsl (dsl) {
-  const ids = extractEffectNamesFromDsl(dsl, await getManifest()).map((e) => e.effectId)
+  // Rows may lack an id (or carry a non-string one); loadEffects is the single place that
+  // validates an id, so a bad row is skipped there instead of aborting its siblings here.
+  const ids = extractEffectNamesFromDsl(dsl, await getManifest()).map((e) => e?.effectId)
   await loadEffects(ids)
 }
 
@@ -65,10 +88,12 @@ export async function compileDsl (dsl, options = {}) {
 }
 
 export async function loadEffects (ids) {
+  // for...of over a missing id list throws an opaque "not iterable"; name the contract instead.
+  if (!Array.isArray(ids)) throw new TypeError('loadEffects expects an array of effect ids')
   await ensureBooted()
   const allChoices = {}
   for (const id of ids) {
-    if (_loaded.has(id)) continue
+    if (typeof id !== 'string' || id.length === 0 || _loaded.has(id)) continue
     const [ns, eff] = id.split('/')
     try {
       const mod = await import(new URL(`${ns}/${eff}.js`, EFFECTS_BASE).href)
