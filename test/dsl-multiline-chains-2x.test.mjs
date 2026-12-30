@@ -131,6 +131,113 @@ test('consecutive statements stay distinct: a chain ends when the next token is 
     [['noise'], ['blur', 'Write']])
 })
 
+test('a dangling dot fails identically at end of file, line, block and before render', () => {
+  // §4.1 step 2d: after `.` the next token must start a call. The failure is
+  // `Expected identifier` (P001) whatever whitespace, comment or construct the
+  // dot runs into — a line break may join a chain but never completes one.
+  const canonical = { code: 'P001', message: 'Expected identifier at at' }
+  assert.deepEqual(failure('noise(scaleX: 5).\n'), canonical)
+  assert.deepEqual(failure('noise(scaleX: 5)\n.\n'), canonical)
+  assert.deepEqual(failure('noise(scaleX: 5).\n// nothing follows\n'), canonical)
+  assert.deepEqual(failure('noise(scaleX: 5).write(o0)\n.\nrender(o0)\n'), canonical)
+  assert.deepEqual(failure('if (1) {\nnoise(scaleX: 5).\n}\nrender(o0)\n'), canonical)
+})
+
+test('a comment cannot sit between a callee name and its `(`', () => {
+  // Comments are skipped around the dot (§4.1 step 2c) but not between a name and
+  // its argument list (§4.2 step 3), so the line break is insignificant only where
+  // the comment is already legal.
+  const single = 'noise /* c */ (scaleX: 5)\n'
+  assert.deepEqual(failure('noise /* c */ (scaleX: 5)\n'), { code: 'P001', message: "Expect '(' at at" })
+  assert.deepEqual(failure('noise // c\n(scaleX: 5)\n'), failure(single))
+  assert.deepEqual(failure('noise // c\n(scaleX: 5)\n'), failure('noise /* c */\n(scaleX: 5)\n'))
+  // The same comments are ignored when they precede a dot-called step, on the dot
+  // line or after it, and they attach to the call they precede.
+  const chain = core.parse(core.lex(HEAD + 'noise(scaleX: 5)\n. // after the dot\nblur(radiusX: 2)\n'
+    + '.write(o0)\nrender(o0)\n')).plans[0].chain
+  assert.deepEqual(chain.map(n => n.name ?? 'Write'), ['noise', 'blur', 'Write'])
+  assert.deepEqual(chain[1].leadingComments, ['// after the dot'])
+  // A comment opening the argument list is skipped, as it is in the one-line form.
+  const inArgs = core.parse(core.lex(HEAD + 'noise( // first arg\nscaleX: 5).write(o0)\nrender(o0)\n')).plans[0]
+  assert.deepEqual(inArgs.chain.map(n => n.name ?? 'Write'), ['noise', 'Write'])
+  assert.equal(inArgs.chain[0].leadingComments, undefined)
+})
+
+test('write() keeps its single-surface contract across line breaks', () => {
+  // A trailing comma is legal in a call's kwargs (§4.2 step 4) but not in write().
+  assert.deepEqual(failure('noise().write(o0,\n)\nrender(o0)\n'), { code: 'P002', message: "Expect ')' at at" })
+  assert.deepEqual(failure('noise().write(o0,\n)\nrender(o0)\n'), failure('noise().write(o0,)\nrender(o0)\n'))
+  assert.deepEqual(failure('noise().write(o0,\no1)\nrender(o0)\n'), failure('noise().write(o0, o1)\nrender(o0)\n'))
+  const empty = failure('noise().write(\n)\nrender(o0)\n')
+  assert.equal(empty.code, 'P005')
+  assert.match(empty.message, /requires an explicit surface reference/)
+  assert.deepEqual(empty, failure('noise().write()\nrender(o0)\n'))
+})
+
+test('a write that is not the last step stays a passthrough node in both layouts', () => {
+  // §3.3 step 4: only a terminal write supplies `write`; a mid-chain write is an
+  // ordinary node, so the statement has no surface and the validator reports S001.
+  const multiline = 'noise(scaleX: 5)\n.write(o0)\n.blur(radiusX: 2)\nrender(o0)\n'
+  const singleLine = 'noise(scaleX: 5).write(o0).blur(radiusX: 2)\nrender(o0)\n'
+  assert.deepEqual(ops(multiline), [['noise', 'Write', 'blur']])
+  const plan = core.parse(core.lex(HEAD + multiline)).plans[0]
+  assert.equal(plan.write, null)
+  assert.deepEqual(core.compile(HEAD + multiline).diagnostics.map(d => d.code), ['S001'])
+  assert.equal(compiled(multiline), compiled(singleLine))
+})
+
+test('.write() is rejected in expression context whatever the layout', () => {
+  const multiline = 'let x = noise(scaleX: 5)\n  .blur(radiusX: 2)\n  .write(o0)\n'
+  const failureCase = failure(multiline)
+  assert.equal(failureCase.code, 'P005')
+  assert.match(failureCase.message, /only allowed in statement context/)
+  assert.deepEqual(failureCase, failure('let x = noise(scaleX: 5).blur(radiusX: 2).write(o0)\n'))
+  // Control: the same multiline chain without write() does bind in expression
+  // context, so the P005 above comes from the write and not from the break.
+  const bound = core.parse(core.lex(HEAD + 'let x = noise(scaleX: 5)\n  .blur(radiusX: 2)\nrender(o0)\n'))
+  assert.equal(bound.vars.length, 1)
+  assert.equal(bound.vars[0].expr.type, 'Chain')
+  assert.equal(bound.vars[0].expr.chain.length, 2)
+  assert.equal(bound.plans.length, 0)
+  assert.equal(core.compile(HEAD + 'let x = noise(scaleX: 5)\n  .blur(radiusX: 2)\nrender(o0)\n').diagnostics.length, 0)
+})
+
+test('chain length is not bounded by the number of line breaks', () => {
+  const long = 'noise(scaleX: 5)' + '\n.blur(radiusX: 2)'.repeat(40) + '\n.write(o0)\nrender(o0)\n'
+  assert.equal(core.parse(core.lex(HEAD + long)).plans[0].chain.length, 42)
+  assert.equal(core.compile(HEAD + long).diagnostics.length, 0)
+  assert.equal(compiled(long),
+    compiled('noise(scaleX: 5)' + '.blur(radiusX: 2)'.repeat(40) + '.write(o0)\nrender(o0)\n'))
+})
+
+test('CR-only line breaks end a comment nowhere, unlike LF', () => {
+  // §1.4 rule 2 scans a line comment to `\n` (exclusive), so a CR-only file has no
+  // comment terminator: the rest of the chain is swallowed into the comment. This
+  // is the specified behaviour, not a layout equivalence, and it differs from LF.
+  const body = 'noise(scaleX: 5)\n// s\n.blur(radiusX: 2)\n.write(o0)\n'
+  const parsed = core.parse(core.lex(HEAD + body.replace(/\n/g, '\r')))
+  assert.equal(parsed.plans.length, 1)
+  assert.deepEqual(parsed.plans[0].chain.map(n => n.name ?? 'Write'), ['noise'])
+  assert.equal(parsed.plans[0].chain[0].leadingComments, undefined)
+  assert.equal(parsed.render, null)
+  assert.deepEqual(parsed.trailingComments, ['// s\r.blur(radiusX: 2)\r.write(o0)\r'])
+  // LF and CRLF keep the step and attach the comment instead.
+  for (const eol of ['\n', '\r\n']) {
+    const chain = core.parse(core.lex(HEAD + body.replace(/\n/g, eol))).plans[0].chain
+    assert.deepEqual(chain.map(n => n.name ?? 'Write'), ['noise', 'blur', 'Write'])
+    assert.deepEqual(chain[1].leadingComments, ['// s' + (eol === '\r\n' ? '\r' : '')])
+  }
+})
+
+test('comments collected before a non-dot token belong to the next statement', () => {
+  // §4.1 step 2b restores the position when no DOT follows, so a comment on the
+  // line after a finished chain is handed to whatever comes next.
+  const parsed = core.parse(core.lex(HEAD + 'noise(scaleX: 5).write(o0)\n// orphan\nrender(o0)\n'))
+  assert.deepEqual(parsed.plans[0].chain.map(n => n.name ?? 'Write'), ['noise', 'Write'])
+  assert.deepEqual(parsed.render.leadingComments, ['// orphan'])
+  assert.equal(parsed.plans[0].chain[1].leadingComments, undefined)
+})
+
 test('render() terminates the program identically in both layouts', () => {
   const multiline = 'noise(scaleX: 5).write(o0)\nrender(o0)\nnoise(scaleX: 9)\n.write(o1)\n'
   const singleLine = 'noise(scaleX: 5).write(o0)\nrender(o0)\nnoise(scaleX: 9).write(o1)\n'
