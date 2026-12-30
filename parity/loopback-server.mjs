@@ -33,7 +33,15 @@ function tryListen (server, port, timeoutMs) {
     }
     timer = setTimeout(() => settle(false), timeoutMs)
     server.once('error', () => settle(false))
-    server.listen(port, '127.0.0.1', () => settle(true))
+    try {
+      server.listen(port, '127.0.0.1', () => settle(true))
+    } catch {
+      // A non-numeric or out-of-range candidate port (a malformed NM_TS_PORT)
+      // makes listen() throw ERR_SOCKET_BAD_PORT synchronously instead of
+      // emitting 'error', which would reject the whole chain and skip the
+      // permitted fallbacks. Treat it like any other refused bind.
+      settle(false)
+    }
   })
 }
 
