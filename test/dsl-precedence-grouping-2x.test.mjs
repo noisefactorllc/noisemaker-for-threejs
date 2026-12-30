@@ -250,4 +250,97 @@ test('there is no comparison, equality, or boolean operator layer', () => {
     ['EQUAL@9', 'EQUAL@10']
   )
   assert.deepEqual(diagnostic('noise(1 == 1)'), { code: 'P002', column: 9 })
+  // Same shape in the control-flow positions: the condition parser stops at the
+  // first `=` and the group reports the missing `)` at that column.
+  assert.deepEqual(diagnostic('if (1 == 1) { noise() }'), { code: 'P002', column: 7 })
+  assert.deepEqual(diagnostic('maybe(1 == 1) { noise() }'), { code: 'P002', column: 9 })
+})
+
+test('numeric literals follow the lexer grammar: no exponent, digit after the dot', () => {
+  // Plain decimals and a leading dot are numbers.
+  assert.deepEqual(first('noise(00012)'), num(12, 7))
+  assert.deepEqual(first('noise(.5)'), num(0.5, 7))
+  assert.deepEqual(first('noise(1.25 * 2)'), num(2.5, 7))
+  // `1e3` is NUMBER `1` then IDENT `e3`, so the argument list ends early and the
+  // group reports the missing `)` at the first character it cannot consume.
+  assert.deepEqual(
+    core.lex(program('noise(1e3)')).filter((t) => t.line === 3)
+      .map((t) => `${t.type}:${t.lexeme}@${t.col}`),
+    ['IDENT:noise@1', 'LPAREN:(@6', 'NUMBER:1@7', 'IDENT:e3@8', 'RPAREN:)@10']
+  )
+  for (const body of ['noise(1e3)', 'noise(1.)', 'noise(1..2)']) {
+    assert.deepEqual(diagnostic(body), { code: 'P002', column: 8 }, body)
+  }
+})
+
+test('folding keeps JS double results, including non-finite and signed zero', () => {
+  assert.equal(first('noise(0.1 + 0.2)').value, 0.1 + 0.2)
+  assert.equal(first('noise(100 / 3)').value, 100 / 3)
+  assert.equal(first('noise(1 / 0)').value, Infinity)
+  assert.equal(first('noise(-1 / 0)').value, -Infinity)
+  assert.equal(first('noise(2 * 3 / 0)').value, Infinity)
+  // `0 / 0` is NaN, and NaN survives further literal-only folding.
+  assert.ok(Number.isNaN(first('noise(0 / 0)').value))
+  assert.ok(Number.isNaN(first('noise((0 / 0) + 1)').value))
+  // Signed zero comes from the arithmetic, not from the sign of the literal.
+  assert.ok(Object.is(first('noise(0 / -2)').value, -0))
+  assert.ok(Object.is(first('noise(-0 - 0)').value, -0))
+  assert.ok(Object.is(first('noise(-0 * -1)').value, 0))
+  // A rand operand blocks folding but never normalises the other side.
+  const inf = first('noise(rand() * (1 / 0))')
+  assert.equal(inf.op, '*')
+  assert.deepEqual(inf.right, num(Infinity, 17))
+  assert.equal(inf.left.type, 'Random')
+})
+
+test('Math.PI folds only under its exact capitalisation', () => {
+  assert.equal(first('noise(Math.PI)').value, Math.PI)
+  assert.equal(first('noise(Math.PI * 2)').value, Math.PI * 2)
+  assert.equal(first('noise(-Math.PI)').value, -Math.PI)
+  assert.deepEqual(first('noise(-Math.PI)').loc, { line: 3, col: 8 })
+  // `math` is just an identifier, so `math.PI * 2` has no numeric left operand.
+  assert.deepEqual(first('noise(math.PI)'), { type: 'Member', path: ['math', 'PI'] })
+  assert.deepEqual(diagnostic('noise(math.PI * 2)'), { code: 'P001', column: 7 })
+})
+
+test('unbalanced groups report the offending token, not the opening paren', () => {
+  // EOF: the reported position is the end of input on the following line.
+  try {
+    parse('noise(1 + 2 * 3')
+    assert.fail('an unclosed group must not parse')
+  } catch (error) {
+    assert.equal(error.diagnostic.code, 'P002')
+    assert.deepEqual(error.diagnostic.location, { line: 4, column: 1 })
+  }
+  assert.deepEqual(diagnostic('noise(((1))'), { code: 'P002', column: 1 })
+  assert.deepEqual(diagnostic('noise(())'), { code: 'P001', column: 8 })
+  assert.deepEqual(diagnostic('noise(2 *)'), { code: 'P001', column: 10 })
+  // One `)` too many closes the chain early: the extra one starts a new
+  // statement position, which needs an identifier.
+  assert.deepEqual(diagnostic('noise((1 + 2) * 3))'), { code: 'P001', column: 19 })
+})
+
+test('the folded location is the leftmost literal, across lines and nesting', () => {
+  assert.deepEqual(first('noise(1 +\n     2 * 3)'), num(7, 7))
+  const randFirst = first('noise(rand() +\n 2 * 3)')
+  assert.equal(randFirst.op, '+')
+  assert.equal(randFirst.right.value, 6)
+  assert.deepEqual(randFirst.right.loc, { line: 4, col: 2 })
+  const deep = `noise(${'('.repeat(64)}1 + 2 * 3${')'.repeat(64)})`
+  assert.deepEqual(first(deep), num(7, 71))
+  const signs = `noise(${'-'.repeat(101)}1)`
+  assert.deepEqual(first(signs), num(-1, 108))
+})
+
+test('array literals fold their elements and are not numbers', () => {
+  const pair = first('noise([(1 + 2) * 3, 4 - 1])')
+  assert.equal(pair.type, 'ArrayLiteral')
+  assert.deepEqual(pair.elements, [num(9, 9), num(3, 21)])
+  assert.deepEqual(first('noise([[1 + 2]])').elements[0].elements, [num(3, 9)])
+  // Arrays and calls are carried verbatim next to a rand operand, but are a
+  // P001 when the arithmetic needs a number.
+  assert.equal(first('noise([1 + 2] + rand())').left.type, 'ArrayLiteral')
+  assert.deepEqual(diagnostic('noise([1] * 2)'), { code: 'P001', column: 7 })
+  assert.deepEqual(diagnostic('noise(1 + [2])'), { code: 'P001', column: 11 })
+  assert.deepEqual(diagnostic('noise(vec2(1, 2) * 3)'), { code: 'P001', column: 7 })
 })
