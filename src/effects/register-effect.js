@@ -172,6 +172,16 @@ function buildOpArgs (core, ns, func, globals, allChoices) {
       uniform: spec.uniform,
       choices: spec.choices,
     }
+    // The compiler's arg schema reads numeric/randomness hints off the registered op, and the
+    // served bundle's own registrar copies them (its globals loop carries `step`, its second
+    // path carries `zero`/`randMin`/`randMax`/`randChance`/`randChoices`). Rebuilding the arg
+    // without them silently drops the declared increment for every live effect — life's
+    // typeCount/matrixSeed lose their integer step, its radii/speeds/friction their fine steps,
+    // and pointsRender's zoom its 0.01 — while the graph still compiles, so only the UI/clamp
+    // metadata shows the loss.
+    for (const metaKey of ['step', 'zero', 'randMin', 'randMax', 'randChance', 'randChoices']) {
+      if (spec[metaKey] !== undefined) arg[metaKey] = spec[metaKey]
+    }
     if (spec.inheritsSeed !== undefined) arg.inheritsSeed = spec.inheritsSeed
     if (spec.unset !== undefined) arg.unset = spec.unset
     if (spec.displayOrder !== undefined) arg.displayOrder = spec.displayOrder

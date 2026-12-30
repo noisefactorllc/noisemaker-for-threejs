@@ -6,9 +6,13 @@ import { bootCore, finalizeEnums, registerEffectInstance } from '../src/effects/
 
 // Regression (2.x): the draw for a particle emitter's seed is taken per call, so labelling the
 // emitter moves the stream. In `search synth, points, render` / `seed 7` /
-// `noise().pointsEmit(_id: "emit").life().pointsRender().write(o0)` the emitter gets seed 39 and
-// life's matrixSeed is 210. Without `_id` the same chain gives the emitter seed 93, matrixSeed 210.
-// Life and pointsRender inherit the emitter's seed; matrixSeed is life's own draw and never moves.
+// `noise().pointsEmit(_id: "emit").life().pointsRender().write(o0)` the emitter gets seed 39.
+// Without `_id` the same chain gives the emitter seed 93. Both keep life's matrixSeed at 210.
+// pointsEmit, life and pointsRender inherit the emitter's seed, so all three follow it; matrixSeed
+// is life's own draw, so it keeps 210 whatever the emitter's seed is. (life's matrixSeed declares
+// inheritsSeed:true upstream, but that marker only breaks the seed tie when matrixSeed is left
+// unset — a `seed 7` chain still draws it, and the value stays put because it does not move with
+// the emitter's inherited seed.)
 // Drives the shipped export-kit engine, booted the same way as test/seed-held.test.mjs.
 const CORE = fileURLToPath(new URL('../export-kit/engine/noisemaker-shaders-core.esm.min.js', import.meta.url))
 const skip = existsSync(CORE) ? false : 'kit engine missing — run `bash vendor/fetch.sh`'
@@ -176,4 +180,32 @@ test('life and pointsRender deposit stages consume the textures their pointsEmit
       assert.ok(!consumed.includes(tex), `${label} consumers must not read ${tex}`)
     }
   }
+})
+
+// Regression (2.x): registerEffectInstance rebuilds each arg from the effect's globals and used to
+// keep only type/default/min/max/uniform/choices, dropping the numeric hints the compiler's op
+// schema carries. The graph still compiles, so the loss only showed up as missing UI increments
+// and `random(...)` ranges. The registered op must reproduce them, and the chained graph keeps
+// compiling with the same seeds.
+test('registered args keep the declared step/randomness metadata', { skip }, async () => {
+  const core = await boot()
+  const registered = []
+  const probe = { ...core, registerOp: (name, def) => { registered.push([name, def]); core.registerOp(name, def) } }
+  const choices = {}
+  for (const [ns, eff] of [['points', 'life'], ['render', 'pointsRender']]) {
+    const { default: instance } = await import(`../export-kit/engine/effects/${ns}/${eff}.js`)
+    await registerEffectInstance(probe, ns, eff, instance, choices)
+  }
+  const argsOf = name => registered.find(([op]) => op === name)[1].args
+  const arg = (op, name) => argsOf(op).find(a => a.name === name)
+
+  assert.equal(arg('points.life', 'typeCount').step, 1)
+  assert.equal(arg('points.life', 'matrixSeed').step, 1)
+  assert.equal(arg('points.life', 'maxSpeed').step, 0.0001)
+  assert.equal(arg('points.life', 'matrixSeed').inheritsSeed, true)
+  assert.equal(arg('render.pointsRender', 'zoom').step, 0.01)
+
+  const labelled = await compile(LABELLED)
+  assert.equal(passOf(labelled, 'node_1', 'init').uniforms.seed, 39)
+  for (const pass of passes(labelled, 'node_2', 'life')) assert.equal(pass.uniforms.matrixSeed, 210)
 })
