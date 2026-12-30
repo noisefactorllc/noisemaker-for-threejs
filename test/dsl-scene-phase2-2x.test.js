@@ -274,3 +274,80 @@ test('malformed spellings surface the parser diagnostics, not silent acceptance'
   // 0.001 is the accepted spelling of the same magnitude
   assert.equal(callOf('sprite(size: 0.001)').kwargs.size.value, 0.001)
 })
+
+test('number boundaries: a dot needs a digit on both sides — no trailing dot, no bare dot', { skip }, () => {
+  // `2.` lexes NUMBER "2" then DOT (rule 17 requires a digit after '.'), so the
+  // call is left open and the parser reports P002 at the stray '.', not a Number.
+  const trailing = parseError('sprite(size: 2.)')
+  assert.equal(trailing.diagnostic.code, 'P002')
+  assert.equal(trailing.diagnostic.location.column, 15, 'P002 points at the trailing dot')
+
+  // `.` alone never starts a NUMBER (rule 13 needs `.` + digit); it is a DOT and
+  // cannot open an expression (rule for `.` is member access only).
+  const bare = parseError('sprite(size: .)')
+  assert.equal(bare.diagnostic.code, 'P001')
+  assert.equal(bare.diagnostic.location.column, 14)
+
+  // uppercase exponent is no more a NUMBER than lowercase: 'E' ends the number.
+  const upper = parseError('sprite(size: 1E3)')
+  assert.equal(upper.diagnostic.code, 'P002')
+  assert.equal(upper.diagnostic.location.column, 15)
+
+  // leading zeros are consumed by the digit rule and fold through parseFloat.
+  assert.equal(callOf('sprite(size: 007)').kwargs.size.value, 7)
+  // signed zero keeps its IEEE-754 sign; the sign lives on the parser node, not the lexeme.
+  assert.ok(Object.is(callOf('sprite(size: -0)').kwargs.size.value, -0))
+})
+
+test('repeated unary signs fold into one Number value', { skip }, () => {
+  assert.equal(callOf('sprite(size: -2)').kwargs.size.value, -2)
+  assert.equal(callOf('sprite(size: --0.5)').kwargs.size.value, 0.5)
+  assert.equal(callOf('sprite(size: -+-0.5)').kwargs.size.value, 0.5)
+  // a parenthesised operand keeps the unary node and its sign
+  assert.equal(callOf('sprite(size: -(0.5))').kwargs.size.value, -0.5)
+})
+
+test('points arrays keep the authored shape — arity is not validated in the frontend', { skip }, () => {
+  const points = (call) => callOf(call).kwargs.points
+  const empty = points('line(points: [], width: 2)')
+  assert.equal(empty.type, 'ArrayLiteral')
+  assert.equal(empty.elements.length, 0)
+
+  const innerEmpty = points('line(points: [[]], width: 2)')
+  assert.equal(innerEmpty.elements.length, 1)
+  assert.equal(innerEmpty.elements[0].type, 'ArrayLiteral')
+  assert.equal(innerEmpty.elements[0].elements.length, 0)
+
+  // two- and four-component points survive as written (no coercion to vec3)
+  assert.equal(points('line(points: [[0,0]])').elements[0].elements.length, 2)
+  assert.equal(points('line(points: [[0,0,0,0]])').elements[0].elements.length, 4)
+
+  // a third nesting level is an ArrayLiteral inside an ArrayLiteral, not a Number
+  const deep = points('line(points: [[[0,0,0]]], width: 2)')
+  assert.equal(deep.elements[0].elements[0].type, 'ArrayLiteral')
+  assert.equal(deep.elements[0].elements[0].elements.length, 3)
+})
+
+test('a duplicate kwarg overwrites in place, keeping first-insertion key order', { skip }, () => {
+  const c = callOf('line(width: 2, points: [[0,0,0]], width: 3)')
+  assert.deepEqual(Object.keys(c.kwargs), ['width', 'points'])
+  assert.equal(c.kwargs.width.value, 3)
+
+  // a bare call omits the kwargs property entirely rather than carrying {}
+  assert.equal(callOf('blend()').kwargs, undefined)
+})
+
+test('diagnostics keep exact columns across an interior CRLF line break', { skip }, () => {
+  let err = null
+  try { core.parse(core.lex(program('billboard(width: 0.5,\r\n height:)', '\r\n'))) } catch (caught) { err = caught }
+  assert.ok(err, 'expected a parse error for a CRLF-wrapped call')
+  assert.equal(err.diagnostic.code, 'P001')
+  assert.equal(err.diagnostic.location.line, 4, 'the wrapped argument is on line 4')
+  assert.equal(err.diagnostic.location.column, 9, 'the empty value closes at column 9')
+
+  // CRLF and LF tokenize a call to identical line/column pairs
+  const crlf = core.lex(program('billboard(width: 1)', '\r\n')).filter((t) => t.line === 3)
+  const lf = tokensOf('billboard(width: 1)')
+  assert.deepEqual(crlf.map((t) => [t.type, t.lexeme]), lf.map((t) => [t.type, t.lexeme]))
+  assert.deepEqual(crlf.map((t) => [t.line, t.col]), lf.map((t) => [t.line, t.col]))
+})
