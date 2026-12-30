@@ -444,3 +444,75 @@ test('createThreePipeline preserves the original init error if cleanup throws', 
     Pipeline.prototype.dispose = originalDispose
   }
 })
+
+// The cleanup is synchronous: `pipeline.dispose()` / `backend.destroy()` are called inside the
+// catch block, whose own try only catches a *synchronous* throw. A dispose that returns a
+// rejected promise (an async dispose) must therefore be handled explicitly: dropping the
+// promise turns a cleanup failure into a process-level unhandled rejection, which crashes the
+// host instead of warning, and awaiting it in the catch block would replace the init error.
+test('createThreePipeline keeps the init error when cleanup returns a rejected promise', async () => {
+  const originalInit = Pipeline.prototype.init
+  const originalDispose = Pipeline.prototype.dispose
+  const originalWarn = console.warn
+  const unhandled = []
+  const warnings = []
+  const onUnhandled = (reason) => unhandled.push(reason)
+  let disposeCalls = 0
+
+  Pipeline.prototype.init = async function () {
+    throw new Error('primary init failure with async cleanup')
+  }
+  Pipeline.prototype.dispose = function () {
+    disposeCalls++
+    return Promise.reject(new Error('asynchronous dispose failure'))
+  }
+  console.warn = (...args) => { warnings.push(args) }
+
+  process.on('unhandledRejection', onUnhandled)
+  try {
+    await assert.rejects(
+      () => createThreePipeline({ passes: [], textures: {} }, { renderer: makeMockRenderer(), width: 32, height: 32 }),
+      /primary init failure with async cleanup/,
+    )
+    assert.equal(disposeCalls, 1, 'cleanup must be attempted exactly once')
+    // Let the rejection settle: without the handler it would surface here as unhandled.
+    await new Promise((resolve) => setTimeout(resolve, 25))
+    assert.deepEqual(unhandled, [], 'a rejected async cleanup must not leak as an unhandled rejection')
+    const cleanupWarning = warnings.find((args) => /Failed to dispose ThreeBackend/.test(String(args[0])))
+    assert.ok(cleanupWarning, 'the rejected cleanup is reported through console.warn')
+    assert.match(String(cleanupWarning[1]), /asynchronous dispose failure/)
+  } finally {
+    process.off('unhandledRejection', onUnhandled)
+    console.warn = originalWarn
+    Pipeline.prototype.init = originalInit
+    Pipeline.prototype.dispose = originalDispose
+  }
+})
+
+// A cleanup that returns a non-thenable is the other side of the `typeof cleanup.then`
+// branch: only a rejected promise is covered above, so a returned number, string, null,
+// or a `then` that is not a function must be neither awaited nor reported as a failure.
+test('createThreePipeline ignores a numeric or object cleanup return value', async () => {
+  const originalInit = Pipeline.prototype.init
+  const originalDispose = Pipeline.prototype.dispose
+  const originalWarn = console.warn
+  const warnings = []
+
+  Pipeline.prototype.init = async function () { throw new Error('init failure with a non-thenable cleanup') }
+  console.warn = (...args) => { warnings.push(args) }
+
+  try {
+    for (const returned of [123, 'done', { then: 'not-a-function' }, null, undefined]) {
+      Pipeline.prototype.dispose = function () { return returned }
+      await assert.rejects(
+        () => createThreePipeline({ passes: [], textures: {} }, { renderer: makeMockRenderer(), width: 8, height: 8 }),
+        /init failure with a non-thenable cleanup/,
+      )
+    }
+    assert.deepEqual(warnings, [], 'a non-thenable cleanup value is not a failure and must not warn')
+  } finally {
+    Pipeline.prototype.init = originalInit
+    Pipeline.prototype.dispose = originalDispose
+    console.warn = originalWarn
+  }
+})

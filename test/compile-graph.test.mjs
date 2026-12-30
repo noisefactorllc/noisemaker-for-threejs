@@ -1251,4 +1251,80 @@ test('DSL parser attaches structured diagnostic payload for subchain arguments (
   )
 })
 
+test('compileGraph is deterministic across repeated compiles', { skip }, () => {
+  const source = 'search synth, filter\nnoise(seed: 1, scaleX: 50, scaleY: 50)\n.blur(radiusX: 8, radiusY: 8)\n.write(o0)\nrender(o0)'
+  const first = eng.compileGraph(source)
+  assert.ok(first.passes.length >= 3, 'the chain compiles to several passes')
+  assert.ok(Object.keys(first.programs).length >= 3, 'every pass resolves a program')
+  assert.equal(first.renderSurface, 'o0')
+  // Same source twice must produce an identical pass list and program set: no
+  // shared mutable state (temp surface names, pass counters) leaking between runs.
+  const second = eng.compileGraph(source)
+  assert.deepEqual(second.passes, first.passes)
+  assert.deepEqual(Object.keys(second.programs), Object.keys(first.programs))
+})
 
+test('a failed compile does not corrupt the next successful compile', { skip }, () => {
+  const source = 'search synth, filter\nnoise(seed: 1, scaleX: 50, scaleY: 50)\n.blur(radiusX: 8, radiusY: 8)\n.write(o0)\nrender(o0)'
+  const before = eng.compileGraph(source)
+  // Semantic rejection: unknown argument. The engine reports it as a diagnostic
+  // bag ({ code, diagnostics }) rather than an Error instance.
+  assert.throws(
+    () => eng.compileGraph('search synth\nsolid(bogusParam: 1).write(o0)\nrender(o0)'),
+    (err) => {
+      assert.equal(err.code, 'ERR_COMPILATION_FAILED')
+      assert.ok(Array.isArray(err.diagnostics) && err.diagnostics.length >= 1, 'carries diagnostics')
+      assert.equal(err.diagnostics[0].code, 'S001')
+      assert.equal(err.diagnostics[0].severity, 'error')
+      assert.deepEqual(err.diagnostics[0].location, { line: 2, column: 19 })
+      return true
+    }
+  )
+  // Likewise for a lexer/parser failure, which is a SyntaxError with a `diagnostic`.
+  assert.throws(() => eng.compileGraph(''), (err) => {
+    assert.ok(err instanceof SyntaxError)
+    assert.equal(err.diagnostic.code, 'P004')
+    assert.equal(err.diagnostic.stage, 'parser')
+    return true
+  })
+  const after = eng.compileGraph(source)
+  assert.equal(after.passes.length, before.passes.length)
+  assert.deepEqual(after.passes, before.passes)
+})
+
+// Repeated and failed compiles above are adjacent. Compilation state (temp
+// surface names, pass counters, program keys) is read from the modules the
+// engine already evaluated, so the failure mode they cannot see is a diff kept
+// between two calls rather than reset per call: an unrelated compile in the
+// middle changes what the next compile of the same text produces.
+test('an interleaved compile of different source does not shift the next graph', { skip }, () => {
+  const source = 'search synth, filter\nnoise(seed: 1, scaleX: 50, scaleY: 50)\n.blur(radiusX: 8, radiusY: 8)\n.write(o0)\nrender(o0)'
+  const other = 'search synth\nsolid(color: [0.2, 0.6, 0.9]).write(o0)\nrender(o0)'
+  const first = eng.compileGraph(source)
+  const otherGraph = eng.compileGraph(other)
+  const second = eng.compileGraph(source)
+  // The interleaved compile really did build a different graph, so it is a real disturbance.
+  assert.notDeepEqual(otherGraph.passes, first.passes)
+  assert.deepEqual(second.passes, first.passes, 'pass ids, programs and uniforms must not shift')
+  assert.deepEqual(Object.keys(second.programs), Object.keys(first.programs))
+  assert.equal(second.renderSurface, first.renderSurface)
+})
+
+// `compiledAt` is a timestamp, so it is the only field expected to differ; every
+// structural field (passes, programs, outputs, render surface) must not. Multi-output
+// programs are the plural case the three-pass chain above does not cover.
+test('every structural field is stable across recompiles of a multi-output program', { skip }, () => {
+  const source = 'search synth\nsolid(color: [1, 1, 1]).write(o0)\nsolid(color: [0, 0, 0]).write(o1)\nrender(o0)'
+  const first = eng.compileGraph(source)
+  const second = eng.compileGraph(source)
+  // Both writes survive as separate global surfaces rather than one being folded away.
+  assert.deepEqual(
+    first.passes.map((pass) => pass.outputs.color),
+    ['node_0_out', 'global_o0', 'node_2_out', 'global_o1'],
+  )
+  assert.deepEqual(second.passes, first.passes)
+  assert.deepEqual(second.programs, first.programs)
+  assert.equal(second.renderSurface, first.renderSurface)
+  const differing = Object.keys(first).filter((key) => key !== 'compiledAt' && JSON.stringify(first[key]) !== JSON.stringify(second[key]))
+  assert.deepEqual(differing, [], 'only compiledAt may differ between two compiles of the same source')
+})
