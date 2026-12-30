@@ -200,3 +200,125 @@ test('labelled, unlabelled and second-label feedback stay distinct across both i
   assert.notEqual(plainPins[1][1], noisePins[1][1], 'unlabelled key moved with the node index')
   assert.notEqual(plainPins[1][1], blurPins[1][1], 'unlabelled key moved past the blur insertion')
 })
+
+// A label must survive more than one insertion, not just a single leading chain: the key is
+// text compared across compiles, so a second insertion (itself multi-node) must not move it.
+test('a label survives two stacked insertions and never falls back to the index', { skip }, async () => {
+  const plain = await compile('noise().feedback(_id: "hero").write(o0)')
+  const stacked = await compile('noise().write(o1)\nnoise().blur().write(o2)\nnoise().feedback(_id: "hero").write(o0)')
+
+  assert.deepEqual(colorWrites(stacked), ['global_o1', 'global_o2', 'global_o0'], 'both insertions keep their surfaces ahead of o0')
+  assert.equal(stacked.renderSurface, 'o0', 'render still targets o0')
+
+  const before = feedbackPasses(plain, HERO)
+  const after = feedbackPasses(stacked, HERO)
+  assert.ok(before.sample && before.copy, 'unshifted: both passes keyed by id_hero')
+  assert.ok(after.sample && after.copy, 'stacked: both passes still keyed by id_hero')
+  assert.equal(after.sample.inputs.selfTex, before.sample.inputs.selfTex, 'the sampled key is identical to the unshifted program')
+  assert.equal(after.copy.outputs.fragColor, before.copy.outputs.fragColor, 'the copy target is identical to the unshifted program')
+  assert.equal(selfTexState(stacked, after.sample.nodeId), HERO, 'state key still id_hero after two insertions')
+  // The step moved, so the pin cannot be explained by the node index standing still.
+  assert.notEqual(after.sample.nodeId, before.sample.nodeId, 'the feedback step really moved down the chain')
+  assert.notEqual(HERO, unlabelled(after.sample.nodeId), 'no index fallback on the labelled node')
+})
+
+// The _id grammar is a string literal of letters, digits and '_' starting with a letter. Anything
+// else is a compile error, never a silently index-derived key: a typo must not quietly disable
+// pinning.
+test('malformed _id spellings are rejected and never fall back to an index key', { skip }, async () => {
+  const bad = ['""', '"1hero"', '"_hero"', '"a.b"', '3', '"hero-side"', '"hero "', 'true']
+  for (const spelling of bad) {
+    await assert.rejects(
+      () => compile(`noise().feedback(_id: ${spelling}).write(o0)`),
+      err => {
+        assert.equal(err.code, 'ERR_COMPILATION_FAILED', `${spelling}: rejected as a compilation failure`)
+        assert.ok(err.diagnostics.some(d => d.code === 'S001' && d.severity === 'error'),
+          `${spelling}: S001 names the _id grammar`)
+        return true
+      },
+      `${spelling} must not compile`
+    )
+  }
+
+  // Upper boundary of the same grammar: capitals, inner digits and doubled underscores are legal.
+  for (const spelling of ['Hero2_X', 'a__b']) {
+    const graph = await compile(`noise().feedback(_id: "${spelling}").write(o0)`)
+    assert.equal(selfTexState(graph, feedbackPasses(graph, `id_${spelling}@filter.feedback__selfTex`).sample.nodeId),
+      `id_${spelling}@filter.feedback__selfTex`, `${spelling}: a legal identifier keeps its own key`)
+  }
+})
+
+// `_id: "node_3"` is a legal identifier and is also the shape of an index-derived key, so the two
+// must stay textually distinct or the labelled node would adopt the unlabelled node's texture.
+test('an _id spelled like an index key does not collide with that index', { skip }, async () => {
+  const graph = await compile('noise().write(o1)\nnoise().feedback().write(o2)\nnoise().feedback(_id: "node_3").write(o0)')
+
+  const indexKeyed = unlabelled('node_3')
+  const labelled = 'id_node_3@filter.feedback__selfTex'
+  assert.notEqual(indexKeyed, labelled, 'the two keys differ as text')
+  assert.ok(graph.passes.some(pass => pass.inputs?.selfTex === indexKeyed), 'the unlabelled step keeps node_3__selfTex')
+  assert.ok(graph.passes.some(pass => pass.inputs?.selfTex === labelled), 'the labelled step keeps id_node_3@filter.feedback__selfTex')
+  // Pair each sampling pass with the state of its own step, so this never depends on a node index.
+  const samplers = graph.passes.filter(pass => pass.inputs?.selfTex)
+  assert.equal(samplers.length, 2, 'exactly one sampling pass per feedback node')
+  for (const pass of samplers) {
+    assert.equal(selfTexState(graph, pass.nodeId), pass.inputs.selfTex, `${pass.nodeId}: state key matches its sampled texture`)
+  }
+})
+
+// A duplicate label is a warning, not an error: compilation succeeds, the first claimant keeps the
+// label, and every later claimant falls back to its own index so no two nodes share a texture.
+test('a duplicate _id warns, keeps the first claimer and never shares a texture', { skip }, async () => {
+  const warnings = []
+  const realWarn = console.warn
+  console.warn = (...args) => warnings.push(args.join(' '))
+  let graph
+  try {
+    graph = await compile('noise().feedback(_id: "hero").write(o0)\nnoise().feedback(_id: "hero").write(o1)\nnoise().feedback(_id: "hero").write(o2)')
+  } finally {
+    console.warn = realWarn
+  }
+
+  const s010 = warnings.filter(line => line.includes('S010'))
+  assert.ok(s010.length >= 1, `the duplicate _id is reported as S010 (saw ${s010.length})`)
+  assert.deepEqual(Object.keys(graph.elementKeys), ['hero'], 'only one element carries the label')
+
+  const steps = Object.entries(graph.stepStateKeys).filter(([, entry]) => entry.op === 'filter.feedback')
+  assert.equal(steps.length, 3, 'all three feedback steps exist')
+  const keys = steps.map(([node]) => selfTexState(graph, `node_${node}`))
+  assert.equal(new Set(keys).size, keys.length, 'no two feedback steps share a self-texture')
+  assert.equal(keys.filter(key => key === HERO).length, 1, 'exactly one step holds id_hero')
+  const fallbacks = steps.filter(([node]) => selfTexState(graph, `node_${node}`) === unlabelled(`node_${node}`))
+  assert.equal(fallbacks.length, 2, 'the two displaced steps keep their own index key')
+  assert.deepEqual(colorWrites(graph), ['global_o0', 'global_o1', 'global_o2'], 'every write still lands')
+})
+
+// Behaviour recorded rather than endorsed: the _id guard's uniqueness scope is the label text
+// within one compiled block, while the runtime key namespace is (label, effect). A blur label and
+// a feedback label with the same text therefore warn S010 and the feedback step loses its pin,
+// even though `id_hero@filter.blur__blurTemp` and `id_hero@filter.feedback__selfTex` are distinct
+// keys that could coexist. Pinned so a future scope change is a deliberate, visible decision.
+test('a label shared across two effects warns and displaces the later element', { skip }, async () => {
+  const warnings = []
+  const realWarn = console.warn
+  console.warn = (...args) => warnings.push(args.join(' '))
+  let graph
+  try {
+    graph = await compile('noise().blur(_id: "hero").write(o1)\nnoise().feedback(_id: "hero").write(o0)')
+  } finally {
+    console.warn = realWarn
+  }
+
+  assert.ok(warnings.some(line => line.includes('S010')), 'the shared label across effects is reported as S010')
+  assert.deepEqual(Object.keys(graph.elementKeys), ['hero'], 'only the first element keeps the label')
+  assert.equal(graph.elementKeys.hero.key, 'id_hero@filter.blur', 'the blur element won the label')
+
+  // The visible consequence, and the invariant that still holds: the feedback step falls back to
+  // its own index key, so it can never alias the blur element's state.
+  const [node] = Object.entries(graph.stepStateKeys)
+    .filter(([, entry]) => entry.op === 'filter.feedback' && entry.state?._selfTex)
+    .map(([key]) => key)
+  assert.equal(selfTexState(graph, `node_${node}`), unlabelled(`node_${node}`), 'the feedback step keeps its own index key')
+  assert.notEqual(selfTexState(graph, `node_${node}`), 'id_hero@filter.feedback__selfTex',
+    'the displaced step does not adopt the label the blur element won')
+})
