@@ -27,6 +27,11 @@ export function stripBom (text) {
 }
 
 export function parseShadersPragma(version) {
+  // `undefined`/`null` interpolate to the same text as the string "undefined", so
+  // name the actual shape instead of reporting a version the caller never passed.
+  if (version === undefined || version === null) {
+    throw new Error(`Missing shaders pragma version: expected 1, 1.0, or 1.0.353`)
+  }
   if (typeof version !== 'string' || !SHADERS_PRAGMA_PATTERN.test(version)) {
     throw new Error(`Invalid shaders pragma version '${version}': expected 1, 1.0, or 1.0.353`)
   }
@@ -89,7 +94,13 @@ export function extractShadersPragma(dsl, core = null) {
   // line-anchored check below; the core extractor rejects it outright.
   const source = stripBom(dsl)
   if (typeof core?.extractShadersPragma === 'function') {
-    return core.extractShadersPragma(source)
+    // A core extractor supplies the text but not the grammar: validate its answer
+    // with the same pattern `parseShadersPragma` enforces, so a malformed unit
+    // (`9`, `1.`, `latest`) is treated as no pragma instead of failing later with
+    // an unhelpful URL error or a bogus `shaders` tag on the graph.
+    const fromCore = core.extractShadersPragma(source)
+    if (typeof fromCore !== 'string') return null
+    return SHADERS_PRAGMA_PATTERN.test(fromCore) ? fromCore : null
   }
   // Split on CRLF, lone CR, or LF: `shaders` pragma programs authored on classic Mac
   // line endings (or produced by tools that emit bare `\r`) must still be recognized,
@@ -119,39 +130,90 @@ export function extractShadersPragma(dsl, core = null) {
 }
 
 /**
+ * True when `value` is a provider descriptor itself (it carries its own
+ * `manifest`/`loadEffect`/`baseUrl`/`manifestUrl`/`effectBundleUrl`) rather than
+ * a map of descriptors keyed by pragma version.
+ */
+function isProviderDescriptor (value) {
+  if (!value || typeof value !== 'object') return false
+  return typeof value.loadEffect === 'function' ||
+    typeof value.effectBundleUrl === 'function' ||
+    typeof value.baseUrl === 'string' ||
+    typeof value.manifestUrl === 'string' ||
+    value.manifest != null
+}
+
+/**
+ * Normalize a host-supplied base URL: trim surrounding whitespace and drop trailing
+ * slashes. Returns null for anything that is not a usable string, so a blank option
+ * (`'   '`, `''`) counts as absent instead of producing `/effects/manifest.json` —
+ * a relative URL `fetch` resolves against the page origin.
+ *
+ * Trimming matters for the manifest and bundle URLs built below: they are
+ * string-concatenated, so a padded option would embed whitespace in the URL
+ * (`'  https://cdn.example/  /1.0/effects/manifest.json'`), which `fetch` and
+ * `import()` reject or percent-encode.
+ */
+function normalizeBaseUrl (value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim().replace(/\/+$/, '')
+  return trimmed || null
+}
+
+/** Trim a host-supplied URL string; null when it is blank or not a string. */
+function normalizeUrlText (value) {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  return trimmed || null
+}
+
+/**
  * Resolve manifest and effect-bundle URLs (or host provider) for a 1.x pragma.
+ *
+ * A supplied provider that cannot be read must fail closed, never fall through to
+ * the CDN origin: an unkeyed descriptor or a bare base URL used to be ignored, so
+ * an offline host that passed one still made a remote manifest request.
  */
 export function resolveShadersPragmaSource(version, { legacyShadersOrigin, legacyShadersProvider } = {}) {
   const parsed = parseShadersPragma(version)
   let supplied = null
   if (typeof legacyShadersProvider === 'function') {
     supplied = legacyShadersProvider(version, parsed)
+  } else if (typeof legacyShadersProvider === 'string') {
+    supplied = legacyShadersProvider.trim() ? legacyShadersProvider : null
   } else if (legacyShadersProvider instanceof Map) {
     supplied = legacyShadersProvider.get(version) ?? legacyShadersProvider.get('*') ?? null
   } else if (legacyShadersProvider && typeof legacyShadersProvider === 'object') {
-    supplied = Object.hasOwn(legacyShadersProvider, version)
-      ? legacyShadersProvider[version]
-      : (Object.hasOwn(legacyShadersProvider, '*') ? legacyShadersProvider['*'] : null)
+    if (Object.hasOwn(legacyShadersProvider, version)) supplied = legacyShadersProvider[version]
+    else if (Object.hasOwn(legacyShadersProvider, '*')) supplied = legacyShadersProvider['*']
+    else if (isProviderDescriptor(legacyShadersProvider)) supplied = legacyShadersProvider
   }
 
   if (typeof supplied === 'string') {
-    const baseUrl = supplied.replace(/\/+$/, '')
-    return {
-      ...parsed,
-      kind: 'host-url',
-      baseUrl,
-      manifestUrl: `${baseUrl}/effects/manifest.json`,
-      effectBundleUrl: (namespace, name) => `${baseUrl}/effects/${namespace}/${name}.js`,
+    // A host-supplied base is already version-scoped; a blank one cannot name a
+    // location, so treat it as absent and fall through to the origin/CDN branch.
+    const baseUrl = normalizeBaseUrl(supplied)
+    if (baseUrl) {
+      return {
+        ...parsed,
+        kind: 'host-url',
+        baseUrl,
+        manifestUrl: `${baseUrl}/effects/manifest.json`,
+        effectBundleUrl: (namespace, name) => `${baseUrl}/effects/${namespace}/${name}.js`,
+      }
     }
+    supplied = null
   }
   if (supplied && typeof supplied === 'object') {
-    const baseUrl = typeof supplied.baseUrl === 'string' ? supplied.baseUrl.replace(/\/+$/, '') : null
+    const baseUrl = normalizeBaseUrl(supplied.baseUrl)
     return {
       ...parsed,
       kind: 'host-provider',
       baseUrl,
       manifest: supplied.manifest ?? null,
-      manifestUrl: supplied.manifestUrl ?? (baseUrl ? `${baseUrl}/effects/manifest.json` : null),
+      // A descriptor that names only `manifest` (a fully in-memory set) has no
+      // manifestUrl and must not fabricate one from a missing base URL.
+      manifestUrl: normalizeUrlText(supplied.manifestUrl) ?? (baseUrl ? `${baseUrl}/effects/manifest.json` : null),
       loadEffect: typeof supplied.loadEffect === 'function' ? supplied.loadEffect : null,
       effectBundleUrl: typeof supplied.effectBundleUrl === 'function'
         ? supplied.effectBundleUrl
@@ -159,7 +221,7 @@ export function resolveShadersPragmaSource(version, { legacyShadersOrigin, legac
     }
   }
 
-  const origin = (legacyShadersOrigin || DEFAULT_SHADERS_CDN_ORIGIN).replace(/\/+$/, '')
+  const origin = normalizeBaseUrl(legacyShadersOrigin) ?? DEFAULT_SHADERS_CDN_ORIGIN
   const baseUrl = `${origin}/${version}`
   return {
     ...parsed,
@@ -350,7 +412,10 @@ export async function compileDslForHost(core, dsl, {
     throw new Error(`shaders ${pragmaVersion}: vendored engine core does not support isolated 1.x editions`)
   }
 
-  const edition = await ensureLegacyEdition(core, pragmaVersion, dsl, {
+  // Pass the BOM-normalized text, not the raw `dsl`: the 1.x effect scan below hands
+  // it to `core.lex`, which rejects a leading U+FEFF outright, so a BOM-prefixed
+  // `shaders 1` program would compile the pragma but fail inside the edition scan.
+  const edition = await ensureLegacyEdition(core, pragmaVersion, source, {
     legacyShadersOrigin,
     legacyShadersProvider,
     legacyEditions,

@@ -43,6 +43,11 @@ export function stripShaderComments(source, { nested = false } = {}) {
         if (source[i] === '\n' || source[i] === '\r') out += source[i]
         i++
       }
+      // A block comment is a token separator: deleting it outright would glue its
+      // neighbours ('uniform/*c*/vec4' -> 'uniformvec4', '1/*c*/0' -> '10'). Only add
+      // the space when both sides are non-whitespace, so sources that already space a
+      // comment keep their exact layout ('a /* x */ b' stays 'a  b').
+      if (out !== '' && i < n && !/\s/.test(out[out.length - 1]) && !/\s/.test(source[i])) out += ' '
       continue
     }
     out += c

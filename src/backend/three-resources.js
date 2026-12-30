@@ -170,7 +170,12 @@ export function canonicalizeFloat(value) {
  */
 export function parseUniformSizes(source) {
   const sizes = {}
-  const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\]]*\])\s*)?;/g
+  // `[^\[\]]*` not `[^\]]*`: a nested `[` inside the bracket body made the array
+  // group and the trailing `;` fight over the same run of text at every start
+  // offset, so a source with many unterminated `uniform vec4 c [` prefixes cost
+  // quadratic time (128 KB took ~2 s). Excluding `[` keeps the scan linear and
+  // parses the same declarations: a nested `[` is never a valid array declaration.
+  const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\[\]]*\])\s*)?;/g
   const body = stripShaderComments(source)
   let m
   while ((m = re.exec(body))) {
@@ -188,7 +193,8 @@ export function parseUniformSizes(source) {
  */
 export function parseUniformTypes(source) {
   const types = {}
-  const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\]]*\])\s*)?;/g
+  // Same bracket class as parseUniformSizes (see the quadratic-scan note there).
+  const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\[\]]*\])\s*)?;/g
   const body = stripShaderComments(source)
   let m
   while ((m = re.exec(body))) {
