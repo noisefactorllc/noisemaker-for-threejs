@@ -14,6 +14,18 @@ function isUsable (value) {
   return typeof value === 'number' && Number.isFinite(value) && value >= 1
 }
 
+/**
+ * Read one size component off `source` as a plain data property.
+ * Inherited values (Object.prototype pollution, prototype-shaped option objects)
+ * and accessors are not sizes the caller supplied: a getter may throw or return
+ * a different value per read, and an inherited width must not become a surface.
+ */
+function ownDimension (source, key) {
+  if (source === null || typeof source !== 'object') return undefined
+  const descriptor = Object.getOwnPropertyDescriptor(source, key)
+  return descriptor && 'value' in descriptor ? descriptor.value : undefined
+}
+
 /** One dimension: a positive integer, otherwise `fallback` when it is usable, else 1. */
 export function sanitizeDimension (value, fallback) {
   const finite = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : NaN
@@ -29,8 +41,8 @@ export function sanitizeDimension (value, fallback) {
 export function sanitizeSize (width, height, fallback = DEFAULT_FALLBACK) {
   const previous = fallback && typeof fallback === 'object' ? fallback : DEFAULT_FALLBACK
   return {
-    width: sanitizeDimension(width, previous.width),
-    height: sanitizeDimension(height, previous.height),
+    width: sanitizeDimension(width, ownDimension(previous, 'width')),
+    height: sanitizeDimension(height, ownDimension(previous, 'height')),
   }
 }
 
