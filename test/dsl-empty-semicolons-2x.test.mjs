@@ -348,3 +348,99 @@ test('every prefix of a semicolon-heavy program yields a clean SyntaxError, neve
   assert.equal(ok + diagnosed, src.length + 1)
   assert.ok(ok > 0 && diagnosed > 0, `expected a mix, got ok=${ok} diagnosed=${diagnosed}`)
 })
+
+test('empty if/elif/else bodies are legal while a `;` body is still P001 at any depth', async () => {
+  // parseBlock() accepts an immediately closing RBRACE: an empty body is [] with no
+  // implicit statement, and `else` is an array.
+  const opened = await parse('search synth\nif(1){}\nrender(o0)')
+  assert.equal(opened.plans.length, 1)
+  assert.deepEqual(opened.plans[0].then, [])
+
+  const mixed = await parse('search synth\nif(1){}elif(0){solid(0.5).write(o0)}else{}\nrender(o0)')
+  const branch = mixed.plans[0]
+  assert.equal(branch.type, 'IfStmt')
+  assert.deepEqual(branch.then, [])
+  assert.equal(branch.elif.length, 1)
+  assert.equal(branch.elif[0].then.length, 1)
+  assert.equal(branch.elif[0].then[0].write.name, 'o0')
+  assert.deepEqual(branch.else, [])
+
+  // Semicolons are skipped only *after* a statement, so a run where a statement is
+  // required fails at the first one — the same rule as the top level, at any depth.
+  for (const [src, location] of [
+    ['search synth\nif(1){;}\nrender(o0)', { line: 2, column: 7 }],
+    ['search synth\nif(1){;;;}\nrender(o0)', { line: 2, column: 7 }],
+    ['search synth\nif(1){if(0){;}}\nrender(o0)', { line: 2, column: 13 }],
+  ]) {
+    const compiled = await catchErr(() => compile(src))
+    assert.equal(compiled.ok, false, JSON.stringify(src))
+    assert.equal(compiled.error.diagnostic.code, 'P001', JSON.stringify(src))
+    assert.deepEqual(compiled.error.diagnostic.location, location, JSON.stringify(src))
+  }
+
+  // Mirror image inside a closed block: a trailing run is consumed, nesting survives.
+  const nested = await parse('search synth\nif(1){if(0){solid(0.5).write(o0);;}}\nrender(o0)')
+  assert.equal(nested.plans[0].then.length, 1)
+  assert.equal(nested.plans[0].then[0].then.length, 1)
+  assert.equal(nested.plans[0].then[0].then[0].write.name, 'o0')
+})
+
+test('a long semicolon run is token-equivalent to one `;` and keeps the EOF location exact', async () => {
+  const run = ';'.repeat(256)
+  const longForm = `search synth\n${run}\nrender(o0)`
+  const shortForm = 'search synth;\nrender(o0)'
+  assert.deepEqual(signature(await parse(longForm)), signature(await parse(shortForm)))
+  assert.deepEqual(await diagCodes(longForm), await diagCodes(shortForm))
+  assert.equal((await parse(longForm)).render.name, 'o0')
+
+  // Still one token per character: EOF sits exactly past the last `;`.
+  const tokens = await lex(`search synth\n${run}`)
+  assert.equal(tokens.filter((t) => t.type === 'SEMICOLON').length, 256)
+  assert.deepEqual({ line: tokens.at(-1).line, col: tokens.at(-1).col }, { line: 2, col: 257 })
+
+  // consumeRender() eats the run directly after `render`, so both spellings are fine.
+  for (const src of [`search synth\nrender(o0)\n${run}`, `search synth\nrender(o0);${run}`]) {
+    assert.deepEqual(await diagCodes(src), [], JSON.stringify(src.slice(0, 24)))
+    assert.equal((await parse(src)).render.name, 'o0', JSON.stringify(src.slice(0, 24)))
+  }
+
+  // But the run stops being consumed once a comment intervenes: the program has
+  // already been terminated, so the semicolons after the trailing comment are
+  // stray tokens and the first one is P001 "Expected end of input".
+  const afterComment = await catchErr(() => compile(`search synth\nrender(o0);\n// t\n${run}`))
+  assert.equal(afterComment.ok, false)
+  assert.equal(afterComment.error.diagnostic.code, 'P001')
+  assert.deepEqual(afterComment.error.diagnostic.location, { line: 4, column: 1 })
+  assert.match(afterComment.error.diagnostic.message, /Expected end of input/)
+  // The same program without the run still parses, with the comment retained.
+  const kept = await parse('search synth\nrender(o0);\n// t')
+  assert.deepEqual(kept.trailingComments, ['// t'])
+})
+
+test('CRLF line endings with semicolons match LF parse trees and diagnostic locations', async () => {
+  const lf = 'search synth;\nsolid(0.5).write(o0);\n// c\n\n;;\nrender(o0);;'
+  const crlf = lf.replaceAll('\n', '\r\n')
+  assert.deepEqual(signature(await parse(crlf)), signature(await parse(lf)))
+  assert.deepEqual(await diagCodes(crlf), await diagCodes(lf))
+  assert.equal((await parse(crlf)).render.name, 'o0')
+  assert.equal(crlf.includes('\r'), true)
+})
+
+test('parsing the same token array twice is stable and trailingComments stay per-parse', async () => {
+  const core = await boot()
+  const tokens = core.lex('search synth;;\nsolid(";").write(o0);\nrender(o0);')
+  const fingerprint = tokens.map((t) => `${t.type}|${t.lexeme}`).join(',')
+  const first = core.parse(tokens)
+  const second = core.parse(tokens)
+  assert.equal(tokens.map((t) => `${t.type}|${t.lexeme}`).join(','), fingerprint,
+    'parse() must not consume or rewrite the token array')
+  assert.deepEqual(signature(second), signature(first))
+  assert.equal(second.render.name, 'o0')
+
+  // Each parse owns its metadata arrays: mutating one must not leak into the next.
+  const one = await parse('search synth\n// t')
+  const two = await parse('search synth\n// t')
+  assert.notEqual(one.trailingComments, two.trailingComments)
+  one.trailingComments.push('// injected')
+  assert.deepEqual(two.trailingComments, ['// t'])
+})
