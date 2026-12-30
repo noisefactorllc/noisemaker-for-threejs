@@ -33,7 +33,11 @@ for (const path of ledgerPaths) {
 }
 const missing = expected.filter((name) => !seen.has(name) && !blocked.has(name))
 assert.equal(missing.length, 0, `fixtures missing from the shard ledgers: ${missing.join(', ')}`)
-const blockedMissing = [...blocked].filter((name) => !seen.has(name))
+// Only an expected fixture can be excused: NM_BLOCKED_CASES is free text from a
+// job definition, so a stale or typo'd name must not subtract from the
+// denominator (a fully covered run would otherwise fail on the arithmetic) and
+// must never be announced as recorded coverage.
+const blockedMissing = expected.filter((name) => blocked.has(name) && !seen.has(name))
 if (blockedMissing.length > 0) {
   console.log(`BLOCKED (recorded, not rendered on this platform): ${blockedMissing.join(', ')}`)
 }
