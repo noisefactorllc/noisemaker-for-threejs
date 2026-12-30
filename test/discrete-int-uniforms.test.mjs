@@ -15,6 +15,106 @@ globalThis.document = globalThis.document || {
   body: { appendChild() {} },
 }
 
+// src/backend/three-backend.js has two module-scope dependencies that are absent in a plain
+// offline checkout: the `three` peer/dev package, and the git-ignored vendored engine bundle that
+// src/engine-browser.js imports statically (`vendor/noisemaker/` is fetched by vendor/fetch.sh).
+// Either one fails the whole file with ERR_MODULE_NOT_FOUND before a single test runs, even
+// though every test here only exercises three-resources.js / ThreeBackend's pure uniform paths.
+// Resolve the real modules when installed; otherwise map each to an inert in-memory stub, as
+// test/pass-edge-cases.test.mjs does. Static imports are hoisted above hook registration, so the
+// two backend modules stay dynamic imports below.
+const THREE_STUB = `
+export const ColorManagement = { enabled: true }
+export const GLSL3 = '300 es'
+export const HalfFloatType = 1016
+export const FloatType = 1015
+export const UnsignedByteType = 1009
+export const RGBAFormat = 1023
+export const NearestFilter = 1003
+export const LinearFilter = 1006
+export const LinearMipmapLinearFilter = 1008
+export const ClampToEdgeWrapping = 1001
+export const NoColorSpace = ''
+export const NoBlending = 0
+export const CustomBlending = 5
+export const AddEquation = 100
+export const OneFactor = 201
+export const ZeroFactor = 200
+export const SrcAlphaFactor = 204
+export class Vector3 { constructor (x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z } }
+export class Vector4 { constructor () {} }
+export class Sphere { constructor (center, radius) { this.center = center; this.radius = radius } }
+export class BufferAttribute { constructor (array, itemSize = 1) { this.array = array; this.itemSize = itemSize; this.count = array.length / itemSize } }
+export class BufferGeometry {
+  constructor () { this.attributes = {}; this.boundingSphere = null }
+  setAttribute (name, attribute) { this.attributes[name] = attribute; return this }
+  getAttribute (name) { return this.attributes[name] }
+  dispose () {}
+}
+export class Scene { constructor () { this.children = [] } add (o) { this.children.push(o) } }
+export class Camera { constructor () {} }
+export class Mesh { constructor (geometry, material) { this.geometry = geometry; this.material = material } }
+export class Texture { constructor () { this.uuid = 'texture-' + (Texture.count = (Texture.count || 0) + 1) } dispose () {} }
+export class DataTexture extends Texture { constructor (data, w, h) { super(); this.image = { data, width: w, height: h } } }
+export class RawShaderMaterial {
+  constructor (options) { Object.assign(this, options || {}); this.uniforms = this.uniforms || {} }
+  dispose () {}
+}
+export class WebGLRenderTarget {
+  constructor (width, height) { this.width = width; this.height = height; this.texture = {} }
+  setSize () {} dispose () {}
+}
+export class Color { constructor () {} }
+export class WebGLRenderer { constructor (o) { this.canvas = o && o.canvas } getContext () { return {} } }
+`
+
+// engine-browser re-exports these; ThreeBackend only extends Backend and delegates two reference
+// methods to WebGL2Backend.prototype, so the stub keeps the same shape without any GL.
+const ENGINE_STUB = `
+export class Backend {
+  constructor (options = {}) {
+    this.capabilities = {}
+    this.programs = new Map()
+    this.textures = new Map()
+    Object.assign(this, options)
+  }
+  async init () {}
+}
+export class FrameExportQueue { constructor () {} }
+export class WebGL2Backend extends Backend {}
+export class Pipeline { constructor () {} }
+export const createPipeline = () => null
+export const compileGraph = () => ({})
+export const extractEffectNamesFromDsl = () => []
+export const core = {}
+`
+
+const dataUrl = (source) => `data:text/javascript,${encodeURIComponent(source)}`
+
+await (async () => {
+  const { createRequire, registerHooks } = await import('node:module')
+  const { existsSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const require = createRequire(import.meta.url)
+  const installed = (specifier) => {
+    try { require.resolve(specifier); return true } catch { return false }
+  }
+  const threeUrl = installed('three') ? null : dataUrl(THREE_STUB)
+  // The vendored engine is git-ignored; src/engine-browser.js imports it by relative path from
+  // src/, so the hook matches that specifier wherever it is resolved from.
+  const vendorCore = fileURLToPath(new URL('../vendor/noisemaker/noisemaker-shaders-core.esm.js', import.meta.url))
+  const engineUrl = existsSync(vendorCore) ? null : dataUrl(ENGINE_STUB)
+  registerHooks({
+    resolve (specifier, context, nextResolve) {
+      if (threeUrl && specifier === 'three') return { url: threeUrl, shortCircuit: true }
+      if (engineUrl && specifier.endsWith('noisemaker-shaders-core.esm.js')) {
+        return { url: engineUrl, shortCircuit: true }
+      }
+      return nextResolve(specifier, context)
+    },
+  })
+})()
+
 const resources = await import('../src/backend/three-resources.js')
 const { ThreeBackend } = await import('../src/backend/three-backend.js')
 
@@ -178,4 +278,229 @@ test('coerceDiscreteInt rejects rounding across the 2^24 boundary and rounds tie
   assert.equal(resources.coerceDiscreteInt(-16777215.5), -16777215)
   assert.equal(resources.coerceDiscreteInt(1.5), 2)
   assert.equal(resources.coerceDiscreteInt(-1.5), -1)
+})
+
+test('coerceDiscreteInt enforces the exact 2^24 boundary, unsigned sign, booleans and truncation', () => {
+  // The limit is exclusive: exactly 2^24 is already outside |value| < 2^24, and so is -2^24.
+  assert.throws(() => resources.coerceDiscreteInt(16777216), /must satisfy \|value\| < 2\^24/)
+  assert.throws(() => resources.coerceDiscreteInt(-16777216), /must satisfy \|value\| < 2\^24/)
+  // 2^24 - 0.5 rounds UP to 2^24, which only the post-rounding guard catches.
+  assert.throws(() => resources.coerceDiscreteInt(16777215.5), /rounds outside/)
+  // ...but truncation keeps it representable, so truncate mode must not throw here.
+  assert.equal(resources.coerceDiscreteInt(16777215.5, { truncate: true }), 16777215)
+  // Non-finite input is a TypeError (validator), never a RangeError.
+  for (const bad of [NaN, Infinity, -Infinity]) {
+    assert.throws(() => resources.coerceDiscreteInt(bad), (err) => err instanceof TypeError)
+  }
+  // Non-numbers are a TypeError too: a string uniform value never silently becomes 0.
+  assert.throws(() => resources.coerceDiscreteInt('3'), (err) => err instanceof TypeError)
+  // Booleans are the one non-number accepted, and map to 0/1 before rounding.
+  assert.equal(resources.coerceDiscreteInt(true), 1)
+  assert.equal(resources.coerceDiscreteInt(false), 0)
+  assert.equal(resources.coerceDiscreteInt(true, { unsigned: true }), 1)
+  // Unsigned rejects a negative result (including -0.4, which rounds to canonical 0).
+  assert.throws(() => resources.coerceDiscreteInt(-1, { unsigned: true }), /must be non-negative/)
+  assert.equal(resources.coerceDiscreteInt(-0.4, { unsigned: true }), 0)
+  assert.equal(resources.coerceDiscreteInt(-0, { unsigned: true }), 0)
+  // Truncation is toward zero for both signs, unlike Math.round.
+  assert.equal(resources.coerceDiscreteInt(-2.7, { truncate: true }), -2)
+  assert.equal(resources.coerceDiscreteInt(-2.7), -3)
+})
+
+test('the uint path rejects small negatives at validation but wraps them through ToUint32 at upload', () => {
+  // The validator is sign-strict even though the operand would round to canonical 0: unsigned
+  // uniforms describe a shader-declared domain, so a negative there is a caller bug.
+  assert.throws(() => resources.coerceDiscreteInt(-2.9, { unsigned: true, truncate: true }), /must be non-negative/)
+  assert.throws(() => resources.coerceDiscreteInt(-16777215, { unsigned: true }), /must be non-negative/)
+  assert.throws(() => resources.coerceDiscreteInt(-16777216, { unsigned: true }), /must satisfy \|value\| < 2\^24/)
+  assert.equal(resources.coerceDiscreteInt(16777215, { unsigned: true }), 16777215)
+  // The draw path has no such luxury — it must never throw — so it falls through to the
+  // WebIDL uint conversion, which wraps a small negative to the top of the uint range.
+  // Rounding and truncation disagree here: -2.9 rounds to -3, but truncates to -2.
+  assert.equal(resources.roundDiscreteIntForUpload(-2.9, { unsigned: true }), 4294967293)
+  assert.equal(resources.roundDiscreteIntForUpload(-2.9, { unsigned: true, truncate: true }), 4294967294)
+  assert.equal(resources.roundDiscreteIntForUpload(-1, { unsigned: true }), 4294967295)
+  // Truncation past the int range wraps too instead of raising or clamping.
+  assert.equal(resources.roundDiscreteIntForUpload(3000000000, { truncate: true }), -1294967296)
+  assert.equal(resources.roundDiscreteIntForUpload(-3000000000), -3000000000)
+  assert.equal(resources.roundDiscreteIntForUpload(3000000000, { unsigned: true }), 3000000000)
+})
+
+test('ThreeBackend.setUniform rounds uvec components, broadcasts a uvec scalar, and packs a u32 slot', async () => {
+  const backend = new ThreeBackend(makeMockRenderer())
+  const prog = await backend.compileProgram('uvec-prog', {
+    glsl: [
+      '#version 300 es',
+      'precision highp float;',
+      'precision highp int;',
+      'uniform uvec2 cell;',
+      'uniform ivec3 grid;',
+      'out vec4 fragColor;',
+      'void main() { fragColor = vec4(float(cell.x), float(grid.x), 0.0, 1.0); }',
+    ].join('\n'),
+  })
+  const { material, uniformSizes, uniformTypes } = prog
+  assert.equal(uniformTypes.cell, 'uvec2')
+  assert.equal(uniformSizes.cell, 2)
+
+  // Each component is rounded on its own; a negative component of a uvec wraps, it does not
+  // throw at draw time.
+  backend.setUniform(material, 'cell', [-1, 2.5], uniformSizes, uniformTypes)
+  assert.deepEqual(material.uniforms.cell.value, [4294967295, 3])
+  // A bare scalar broadcasts to every component after rounding (3.5 -> 4, not 3).
+  backend.setUniform(material, 'cell', 3.5, uniformSizes, uniformTypes)
+  assert.deepEqual(material.uniforms.cell.value, [4, 4])
+  // A signed ivec3 keeps sign symmetry and canonicalizes -0 to +0.
+  backend.setUniform(material, 'grid', [-2.5, -0.4, 2.5], uniformSizes, uniformTypes)
+  assert.deepEqual(material.uniforms.grid.value, [-2, 0, 3])
+  assert.equal(Object.is(material.uniforms.grid.value[1], -0), false)
+
+  // The std140 packer accepts the literal 'u32' spelling (not just 'uint') and wraps negatives.
+  const layout = {
+    flags: { slot: 0, components: 'x', type: 'u32' },
+    count: { slot: 0, components: 'y', type: 'int' },
+  }
+  const bytes = backend.packUniformsWithLayout({ flags: -2.5, count: 16777216.4 }, layout)
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  assert.equal(view.getUint32(0, true), 4294967294)
+  assert.equal(view.getInt32(4, true), 16777216)
+})
+
+test('roundDiscreteIntForUpload never throws at draw time, including past 2^24 and non-finite values', () => {
+  // Binder-level rounding is deliberately beyond the validator's range: the draw path must not
+  // throw if an out-of-range value reaches it. 2^24 - 0.5 rounds up past the boundary.
+  assert.equal(resources.roundDiscreteIntForUpload(16777215.5), 16777216)
+  assert.equal(resources.roundDiscreteIntForUpload(3.5), 4)
+  // Non-finite input propagates instead of raising.
+  assert.equal(resources.roundDiscreteIntForUpload(Infinity), Infinity)
+  assert.equal(Number.isNaN(resources.roundDiscreteIntForUpload(NaN)), true)
+  // -0 always canonicalizes to +0 so a signed-zero never reaches the int upload path.
+  assert.equal(Object.is(resources.roundDiscreteIntForUpload(-0), 0), true)
+  assert.equal(Object.is(resources.roundDiscreteIntForUpload(-0.4), 0), true)
+  // Unsigned wraps through ToUint32 rather than throwing on a negative value.
+  assert.equal(resources.roundDiscreteIntForUpload(-2.5, { unsigned: true }), 4294967294)
+  assert.equal(resources.roundDiscreteIntForUpload(4.5, { unsigned: true }), 5)
+  // Booleans bypass rounding on both paths.
+  assert.equal(resources.roundDiscreteIntForUpload(true), 1)
+  assert.equal(resources.roundDiscreteIntForUpload(false, { unsigned: true }), 0)
+})
+
+test('coerceDiscreteInt reads rounding flags from own properties only', () => {
+  // ownOption exists so an inherited truncate/unsigned cannot switch rounding. Until now
+  // only the name-option path had coverage; the two rounding flags are the load-bearing
+  // half (an inherited truncate silently turned 2.9 into 2 for every legacy pass).
+  assert.equal(resources.coerceDiscreteInt(2.9, { __proto__: { truncate: true } }), 3)
+  assert.equal(resources.coerceDiscreteInt(-2.9, { __proto__: { truncate: true } }), -3)
+  assert.equal(resources.coerceDiscreteInt(-3, { __proto__: { unsigned: true } }), -3)
+  // Object.create is the same prototype chain spelled without the literal syntax.
+  assert.equal(resources.coerceDiscreteInt(2.9, Object.create({ truncate: true })), 3)
+  // An own property is honoured, so the check above is not "truncate never applies".
+  assert.equal(resources.coerceDiscreteInt(2.9, { truncate: true }), 2)
+  // A non-object bag carries no options at all: null, undefined and a number all round.
+  assert.equal(resources.coerceDiscreteInt(2.9, null), 3)
+  assert.equal(resources.coerceDiscreteInt(2.9, undefined), 3)
+  assert.equal(resources.coerceDiscreteInt(2.9, 7), 3)
+  assert.equal(resources.roundDiscreteIntForUpload(2.9, null), 3)
+  assert.equal(resources.roundDiscreteIntForUpload(-2.9, Object.create({ truncate: true })), -3)
+})
+
+test('uniformLabel keeps a falsy name silent and survives Symbol/array/toString-throwing names', () => {
+  // uniformLabel is called only on the throw path and uses String(name), so a Symbol name (which
+  // throws on template interpolation) must still produce the intended TypeError, not a
+  // "cannot convert a Symbol" error that loses the diagnostic.
+  const symMessage = (() => {
+    try { resources.coerceDiscreteInt(NaN, { name: Symbol('seed') }) } catch (err) { return err.message }
+    return null
+  })()
+  assert.equal(symMessage, 'Integer uniform "Symbol(seed)" must be a finite number')
+  // An array name stringifies through the same path instead of being interpolated as [object].
+  assert.equal(
+    (() => {
+      try { resources.coerceDiscreteInt(NaN, { name: ['a', 'b'] }) } catch (err) { return err.message }
+      return null
+    })(),
+    'Integer uniform "a,b" must be a finite number',
+  )
+  // A falsy name (absent, null, '', 0) adds no quoted placeholder at all.
+  assert.equal(
+    (() => {
+      try { resources.coerceDiscreteInt(NaN, { name: '' }) } catch (err) { return err.message }
+      return null
+    })(),
+    'Integer uniform must be a finite number',
+  )
+  assert.equal(
+    (() => {
+      try { resources.coerceDiscreteInt(2 ** 24, { name: 0 }) } catch (err) { return err.message }
+      return null
+    })(),
+    'Integer uniform must satisfy |value| < 2^24',
+  )
+  // The name is converted only when throwing: a name whose toString throws must not replace a
+  // successful coercion, and must not mask the real RangeError message on the throw path.
+  const hostile = { toString() { throw new Error('boom') } }
+  assert.equal(resources.coerceDiscreteInt(2.5, { name: hostile }), 3)
+  assert.throws(() => resources.coerceDiscreteInt(2 ** 24, { name: hostile }), /boom/)
+})
+
+test('coerceDiscreteInt reports a pre-range unsigned negative before the unsigned check', () => {
+  // Ordering: the |value| < 2^24 guard runs before the unsigned sign check, so a large negative
+  // unsigned value is a range error, not a sign error. Both are RangeErrors, so assert the text.
+  assert.throws(() => resources.coerceDiscreteInt(-16777216, { unsigned: true }), /must satisfy \|value\| < 2\^24/)
+  // Just inside the range it is the sign check that fires, and |value| < 2^24 stays accepted.
+  assert.throws(() => resources.coerceDiscreteInt(-16777215, { unsigned: true }), /must be non-negative/)
+  // -16777215.5 rounds to -16777215 (inside the range) and is then rejected by sign only.
+  assert.throws(() => resources.coerceDiscreteInt(-16777215.5, { unsigned: true }), /must be non-negative/)
+  // The same magnitude with truncation also stays inside and is a sign error.
+  assert.throws(() => resources.coerceDiscreteInt(-16777215.9, { unsigned: true, truncate: true }), /must be non-negative/)
+  // A name still appears in the truncation-mode range diagnostic.
+  assert.throws(() => resources.coerceDiscreteInt(16777215.9, { name: 'legacy' }), /"legacy" rounds outside/)
+})
+
+test('ThreeBackend.setUniform maps bool to 0/1 by rounding and leaves non-bool types untouched', async () => {
+  const backend = new ThreeBackend(makeMockRenderer())
+  const prog = await backend.compileProgram('bool-prog', {
+    glsl: [
+      '#version 300 es',
+      'precision highp float;',
+      'uniform bool flag;',
+      'uniform bvec2 pair;',
+      'out vec4 fragColor;',
+      'void main() { fragColor = vec4(1.0); }',
+    ].join('\n'),
+  })
+  const { material, uniformSizes, uniformTypes } = prog
+  assert.equal(uniformTypes.flag, 'bool')
+  assert.equal(uniformTypes.pair, 'bvec2')
+  // A number is rounded then truth-tested: 0.5 -> 1, 0.4 -> 0, matching Math.round semantics
+  // rather than a JS truthiness test (which would make 0.4 true).
+  for (const [input, expected] of [[0.5, 1], [0.4, 0], [2, 1], [-1, 1], [0, 0]]) {
+    backend.setUniform(material, 'flag', input, uniformSizes, uniformTypes)
+    assert.equal(material.uniforms.flag.value, expected, `bool ${input} -> ${expected}`)
+  }
+  backend.setUniform(material, 'flag', true, uniformSizes, uniformTypes)
+  assert.equal(material.uniforms.flag.value, 1)
+  backend.setUniform(material, 'flag', false, uniformSizes, uniformTypes)
+  assert.equal(material.uniforms.flag.value, 0)
+  // A non-number, non-boolean value is passed through rather than coerced to 0, so a caller bug
+  // stays visible instead of silently disabling the branch.
+  backend.setUniform(material, 'flag', 'x', uniformSizes, uniformTypes)
+  assert.equal(material.uniforms.flag.value, 'x')
+  // bvec components are not rounded (bvec has no int/float upload path) — they keep their values.
+  backend.setUniform(material, 'pair', [true, false], uniformSizes, uniformTypes)
+  assert.deepEqual(material.uniforms.pair.value, [true, false])
+})
+
+test('coerceDiscreteInt canonicalizes the -0.5 tie and small-negative truncation to +0', () => {
+  // Math.round(-0.5) is -0 and (-0.9 | 0) is -0: both must leave the coercion as +0 so a
+  // signed zero never reaches the int/uint upload path, and unsigned must accept them
+  // instead of reporting a negative value.
+  assert.equal(Object.is(resources.coerceDiscreteInt(-0.5), 0), true)
+  assert.equal(Object.is(resources.coerceDiscreteInt(-0.5, { unsigned: true }), 0), true)
+  assert.equal(resources.coerceDiscreteInt(0.5), 1)
+  assert.equal(Object.is(resources.coerceDiscreteInt(-0.9, { truncate: true }), 0), true)
+  assert.equal(Object.is(resources.coerceDiscreteInt(-0.9, { truncate: true, unsigned: true }), 0), true)
+  // The upload path agrees with the validator on the same inputs.
+  assert.equal(Object.is(resources.roundDiscreteIntForUpload(-0.5), 0), true)
+  assert.equal(Object.is(resources.roundDiscreteIntForUpload(-0.9, { truncate: true }), 0), true)
 })
