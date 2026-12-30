@@ -182,17 +182,26 @@ for (const [name, names] of Object.entries(RELEASE_JOBS)) {
   })
 }
 
+// The command lines of one job body: full-line and trailing comments dropped,
+// the same way readLines() reads the rest of the workflow, so a commented-out
+// flag cannot satisfy a check. Measured: reading the raw file let a commented
+// `-f series=2.0` pass.
+function liveJobBody (name, job, body = jobBody(name, job)) {
+  return body
+    .map((line) => line.replace(/\s+#[^'"]*$/, '').trim())
+    .filter((line) => line && !line.startsWith('#'))
+}
+
 test('manual 2.x export-kit dispatch jobs run only on 2.x workflow_dispatch', () => {
   for (const [name, names] of Object.entries(MANUAL_2X_DISPATCH_JOBS)) {
     const all = jobs(name)
-    const text = readFileSync(new URL(name, WORKFLOWS), 'utf8')
     for (const job of names) {
       assert.ok(job in all, `${name} has no job ${job}`)
       const condition = all[job]
       assert.ok(!condition.includes('||'), `${name} job ${job} condition has alternative: ${condition}`)
       assert.match(condition, /github\.event_name\s*==\s*'workflow_dispatch'/)
       assert.match(condition, /github\.ref\s*==\s*'refs\/heads\/2\.x'/)
-      assert.ok(text.includes('-f series=2.0'), `${name} job ${job} dispatches series 2.0`)
+      assert.ok(liveJobBody(name, job).includes('-f series=2.0'), `${name} job ${job} dispatches series 2.0`)
     }
   }
 })
@@ -207,4 +216,57 @@ test('the contract reader finds every workflow trigger and job', () => {
   assert.ok('push' in triggers('export-kit.yml'))
   assert.ok('dispatch' in jobs('export-kit.yml'))
   assert.ok('dispatch-2x' in jobs('export-kit.yml'))
+})
+
+// Every job must be classified, or a new job can ship unguarded while the
+// three lists above stay green: the reader would never assert anything about
+// it. A job listed twice, or a listed job that no longer exists, silently
+// weakens the same guarantee.
+test('every workflow job is classified exactly once', () => {
+  for (const name of new Set([...Object.keys(TEST_JOBS), ...Object.keys(RELEASE_JOBS), ...Object.keys(MANUAL_2X_DISPATCH_JOBS)])) {
+    const actual = Object.keys(jobs(name))
+    const listed = [
+      ...(TEST_JOBS[name] ?? []),
+      ...(RELEASE_JOBS[name] ?? []),
+      ...(MANUAL_2X_DISPATCH_JOBS[name] ?? [])
+    ]
+    const duplicates = listed.filter((job, index) => listed.indexOf(job) !== index)
+    assert.deepEqual(duplicates, [], `${name} lists a job twice: ${duplicates}`)
+    const unclassified = actual.filter((job) => !listed.includes(job))
+    assert.deepEqual(unclassified, [], `${name} has unclassified jobs: ${unclassified}`)
+    const stale = listed.filter((job) => !actual.includes(job))
+    assert.deepEqual(stale, [], `${name} lists jobs that do not exist: ${stale}`)
+  }
+})
+
+// The raw (comment-preserving) lines of one job body, from its key to the next
+// top-level job key.
+function jobBody (name, job) {
+  const lines = readFileSync(new URL(name, WORKFLOWS), 'utf8').split(/\r?\n/)
+  const start = lines.findIndex((line) => line === `  ${job}:`)
+  if (start < 0) return []
+  const body = []
+  for (let index = start + 1; index < lines.length; index++) {
+    if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[index])) break
+    body.push(lines[index])
+  }
+  return body
+}
+
+// The reader drops trailing comments, so it must not read `-f series=2.0`
+// out of a commented line: measured, commenting the flag out passed while the
+// check above read the raw file. The check is now made against live lines; this
+// test proves the reader is the thing that distinguishes them, rather than
+// pinning the workflow's text (an explanatory comment is still fine).
+test('the manual 2.x dispatch pins series 2.0 in a live line, not a comment', () => {
+  for (const job of MANUAL_2X_DISPATCH_JOBS['export-kit.yml']) {
+    const body = jobBody('export-kit.yml', job)
+    assert.ok(body.length, `${job} has no body`)
+    const at = body.findIndex((line) => /^\s*-f series=2\.0\s*$/.test(line))
+    assert.ok(at >= 0, `${job} must dispatch -f series=2.0`)
+    // Mutation check on the reader, not on the file: commenting that one line
+    // out must remove it from the live body.
+    const disabled = body.map((line, index) => (index === at ? `# ${line.trim()}` : line))
+    assert.ok(!liveJobBody('export-kit.yml', job, disabled).includes('-f series=2.0'), 'a commented-out series flag must not count')
+  }
 })
