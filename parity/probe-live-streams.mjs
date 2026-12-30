@@ -25,6 +25,7 @@ import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 import { chromium } from '@playwright/test'
 import { chromiumLaunchArgs } from './launch-args.mjs'
+import { resolveRequestFile } from './static-handler.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
@@ -65,8 +66,8 @@ const LISTEN_TIMEOUT_MS = 5000
 function tryListen(port) {
   return new Promise((resolveBind) => {
     const server = createServer((req, rq) => {
-      const p = join(repoRoot, decodeURIComponent(req.url.split('?')[0]))
-      if (!p.startsWith(repoRoot) || !existsSync(p) || !statSync(p).isFile()) { rq.statusCode = 404; rq.end('nf'); return }
+      const p = resolveRequestFile(repoRoot, req.url)
+      if (p === null || !existsSync(p) || !statSync(p).isFile()) { rq.statusCode = 404; rq.end('nf'); return }
       rq.setHeader('Content-Type', MIME[extname(p)] || 'application/octet-stream')
       createReadStream(p).pipe(rq)
     })

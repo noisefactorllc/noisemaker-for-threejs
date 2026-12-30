@@ -11,11 +11,12 @@
 // Usage: node pass-test.mjs [program.dsl] [--size 256] [--time 0.25] [--frames 8]
 
 import { readFileSync, createReadStream, existsSync, statSync } from 'node:fs'
-import { dirname, resolve, join, extname } from 'node:path'
+import { dirname, resolve, extname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createServer } from 'node:http'
 import { chromium } from '@playwright/test'
 import { chromiumLaunchArgs } from './launch-args.mjs'
+import { resolveRequestFile } from './static-handler.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
@@ -37,8 +38,8 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/jav
 function startServer() {
   return new Promise((res) => {
     const server = createServer((req, rsp) => {
-      const p = join(repoRoot, decodeURIComponent(req.url.split('?')[0]))
-      if (!p.startsWith(repoRoot) || !existsSync(p) || !statSync(p).isFile()) {
+      const p = resolveRequestFile(repoRoot, req.url)
+      if (p === null || !existsSync(p) || !statSync(p).isFile()) {
         rsp.statusCode = 404
         return rsp.end('not found')
       }

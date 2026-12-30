@@ -20,6 +20,7 @@ import { spawnSync } from 'node:child_process'
 import { parityBrowserConfig } from './launch-args.mjs'
 import { startLoopbackServer } from './loopback-server.mjs'
 import { serveFile } from './serve-file.mjs'
+import { resolveRequestFile } from './static-handler.mjs'
 import { captureByte, captureMismatch, expectedCaptures, flatCapture, samplePassed } from './timeseries-captures.mjs'
 import { LEGACY_VERSION, legacySource, routeOf } from './fixture-routing.mjs'
 
@@ -109,9 +110,9 @@ const MIME = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/jav
 const harnessPage = join(repoRoot, 'parity', 'page-timeseries.html')
 function startServer(pageInitScript) {
   return startLoopbackServer(() => createServer((req, rq) => {
-    const p = join(repoRoot, decodeURIComponent(req.url.split('?')[0]))
     if (req.url === '/favicon.ico') { rq.statusCode = 204; rq.end(); return }
-    if (!p.startsWith(repoRoot) || !existsSync(p) || !statSync(p).isFile()) { rq.statusCode = 404; rq.end('nf'); return }
+    const p = resolveRequestFile(repoRoot, req.url)
+    if (p === null || !existsSync(p) || !statSync(p).isFile()) { rq.statusCode = 404; rq.end('nf'); return }
     rq.setHeader('Content-Type', MIME[extname(p)] || 'application/octet-stream')
     if (pageInitScript && p === harnessPage) {
       const html = readFileSync(p, 'utf8')
