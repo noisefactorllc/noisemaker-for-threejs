@@ -6,6 +6,25 @@ const ALPHA_MODE = Object.freeze({
 
 const NO_ERROR = Symbol('no-error')
 
+// WebGL2 / OpenGL ES 3.0 only guarantee MAX_TEXTURE_SIZE >= 2048 (the ES 3.0
+// table minimum), so an unprobed backend falls back to that floor rather than a
+// larger guess. A live ThreeBackend records its real value in
+// `capabilities.maxTextureSize` during init().
+const MIN_TEXTURE_SIZE = 2048
+
+// createSlot allocates a Uint8Array staging buffer and a pixel-pack buffer of
+// the same size, so an unbounded request would fail as a process-level OOM
+// instead of a clean RangeError. 256 MiB of RGBA8 covers 8192x8192.
+const MAX_EXPORT_BYTES = 256 * 1024 * 1024
+
+// The axis bound comes from the device, not a fixed constant: a backend that
+// reports a smaller MAX_TEXTURE_SIZE must reject the request up front, or the
+// failure surfaces later as a driver-specific incomplete framebuffer.
+function textureSizeLimit (backend) {
+  const reported = backend?.capabilities?.maxTextureSize
+  return Number.isSafeInteger(reported) && reported > 0 ? reported : MIN_TEXTURE_SIZE
+}
+
 function firstError (current, error) {
   return current !== NO_ERROR ? current : error
 }
@@ -108,7 +127,7 @@ void main() {
 }
 `
 
-function validateDescriptor (descriptor) {
+function validateDescriptor (descriptor, axisLimit) {
   if (!descriptor || typeof descriptor !== 'object') {
     throw new TypeError('Frame export descriptor must be an object')
   }
@@ -130,8 +149,18 @@ function validateDescriptor (descriptor) {
   if (!Number.isFinite(descriptor.fps) || descriptor.fps <= 0) {
     throw new RangeError('Frame export fps must be finite and positive')
   }
+  // A texture wider or taller than this device's MAX_TEXTURE_SIZE cannot be
+  // created to render into, and the failure would surface later as a
+  // driver-specific framebuffer error. Reject it here as a dimension error
+  // instead. The byte cap catches the requests that fit the axis but would
+  // still allocate an unreasonably large staging array.
+  if (descriptor.width > axisLimit || descriptor.height > axisLimit) {
+    throw new RangeError(
+      `Frame export dimensions exceed the texture size limit of ${axisLimit}`,
+    )
+  }
   const byteLength = descriptor.width * descriptor.height * 4
-  if (!Number.isSafeInteger(byteLength)) {
+  if (!Number.isSafeInteger(byteLength) || byteLength > MAX_EXPORT_BYTES) {
     throw new RangeError('Frame export dimensions are too large')
   }
   return byteLength
@@ -155,7 +184,7 @@ export class ThreeFrameExportAdapter {
   }
 
   createSlot (index, descriptor) {
-    const byteLength = validateDescriptor(descriptor)
+    const byteLength = validateDescriptor(descriptor, textureSizeLimit(this.backend))
     const gl = this.gl
     const data = new Uint8Array(byteLength)
     const slot = {
