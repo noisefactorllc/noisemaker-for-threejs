@@ -167,3 +167,168 @@ test('surface references outside o0..o7 stay rejected', async () => {
     })
   }
 })
+
+// --- boundary hardening -----------------------------------------------------
+// The range rule is `^o[0-7]$`, so every near-miss lexeme below must be decided
+// by which token it becomes, not by luck: o7 is the last OUTPUT_REF, o07/o00/o77
+// are out-of-range OUTPUT_REFs (L004), and o8x/o7x stop being refs at all once a
+// trailing identifier follows (P005 from the parser). Each rejection is paired
+// with the same program at an in-range surface so the pass cannot come from a
+// program that was never compiled.
+
+const rejection = (core, source) => {
+  let thrown = null
+  try { core.compileGraph(source) } catch (err) { thrown = err }
+  assert.ok(thrown, `expected a rejection for: ${source.replace(/\n/g, ' | ')}`)
+  return thrown
+}
+
+test('padded numeric surface lexemes are out of range, not silently truncated', async () => {
+  const core = await boot()
+  for (const bad of ['o00', 'o07', 'o08', 'o77']) {
+    const err = rejection(core, program([`noise().write(${bad})`]))
+    const diag = err.diagnostic ?? err.diagnostics?.[0] ?? {}
+    assert.equal(diag.code, 'L004', `${bad}: ${err.message}`)
+    assert.ok(err.message.includes(`'${bad}' is out of range`), `${bad}: message names the lexeme, got ${err.message}`)
+    assert.deepEqual(diag.location, { line: 2, column: 15 }, `${bad}: points at the offending lexeme`)
+    // Contrast: the same slot at the range edge compiles and keeps the surface.
+    const ok = core.compileGraph(program(['noise().write(o7)'], 'o7'))
+    assert.equal(ok.renderSurface, 'o7')
+    assert.deepEqual(globalOutputs(ok), ['global_o7'])
+  }
+  // o7 itself is the boundary that must still be an output ref.
+  assert.deepEqual(globalOutputs(await compile(['noise().write(o7)'], 'o7')), ['global_o7'])
+})
+
+test('multi-digit surface refs stay OUTPUT_REFs and are range-checked, not truncated', async () => {
+  const core = await boot()
+  // A digit run is consumed whole, so the lexeme is an OUTPUT_REF and the range
+  // check (not the parser) owns the verdict. o10/o71/o007 must never fall back to
+  // o1/o7/o07 by keeping only the first digit.
+  for (const bad of ['o10', 'o71', 'o007', 'o99']) {
+    const err = rejection(core, program([`noise().write(${bad})`]))
+    const diag = err.diagnostic ?? err.diagnostics?.[0] ?? {}
+    assert.equal(diag.code, 'L004', `${bad}: ${err.message}`)
+    assert.ok(err.message.includes(`'${bad}' is out of range`), `${bad}: message keeps the whole lexeme, got ${err.message}`)
+    assert.deepEqual(diag.location, { line: 2, column: 15 }, `${bad}: points at the lexeme`)
+  }
+  // Contrast: one digit inside the range still compiles and writes its own surface.
+  const ok = core.compileGraph(program(['noise().write(o1)'], 'o1'))
+  assert.deepEqual(globalOutputs(ok), ['global_o1'])
+})
+
+test('a bare or non-lowercase surface word is not an OUTPUT_REF at all', async () => {
+  const core = await boot()
+  // No default surface may be implied by a bare `o`, and the ref is case sensitive:
+  // these reach write() as ordinary identifiers and fail the argument contract.
+  for (const bad of ['o', 'O7', 'o_7']) {
+    const err = rejection(core, program([`noise().write(${bad})`]))
+    const diag = err.diagnostic ?? err.diagnostics?.[0] ?? {}
+    assert.equal(diag.code, 'P005', `${bad} must not become a surface ref, got ${diag.code}: ${err.message}`)
+  }
+  // Same slot with an explicit in-range ref is accepted, so the rejection is the
+  // argument shape and not the surrounding program.
+  assert.deepEqual(globalOutputs(await compile(['noise().write(o7)'], 'o7')), ['global_o7'])
+})
+
+test('inner whitespace splits the surface token instead of selecting a neighbour', async () => {
+  const core = await boot()
+  // `write( o7 )` trims padding, but `write(o 7)` must not become o7 or o.
+  const err = rejection(core, program(['noise().write(o 7)']))
+  assert.equal((err.diagnostic ?? {}).code, 'P005', String(err.message))
+  const padded = core.compileGraph(program(['noise().write( o7 )'], 'o7'))
+  assert.deepEqual(globalOutputs(padded), ['global_o7'], 'padding around the ref is still accepted')
+  for (let i = 0; i < 8; i++) {
+    if (i === 7) continue
+    assert.equal(writersOf(padded, `o${i}`).length, 0, `o${i} untouched`)
+  }
+})
+
+test('a trailing identifier turns a write target into a parser error, not a range error', async () => {
+  const core = await boot()
+  for (const bad of ['o7x', 'o8x', 'o9x']) {
+    const err = rejection(core, program([`noise().write(${bad})`]))
+    const diag = err.diagnostic ?? err.diagnostics?.[0] ?? {}
+    assert.equal(diag.code, 'P005', `${bad} is not an OUTPUT_REF, got ${diag.code}: ${err.message}`)
+    assert.ok(err.message.includes('explicit surface reference'), `${bad}: ${err.message}`)
+  }
+})
+
+test('an out-of-range surface is rejected even in a dead let chain and inside control flow', async () => {
+  const core = await boot()
+  // The unused chain emits nothing at runtime, but the lexer still rejects o8:
+  // dead-code elimination must not be a way to smuggle an invalid surface in.
+  const dead = rejection(core, program(['noise().write(o0)', 'let a = read(o8)']))
+  assert.equal(dead.diagnostic?.code, 'L004', String(dead.message))
+  assert.deepEqual(dead.diagnostic.location, { line: 3, column: 14 })
+  // Same statement with an in-range read changes nothing about the o0 write.
+  const live = await compile(['noise().write(o0)', 'let a = read(o7)'])
+  assert.deepEqual(globalOutputs(live), ['global_o0'])
+  // Inside an `if` body the runtime refuses to expand control flow, but the
+  // lexer's range check fires first, so the surface error is the one reported.
+  const guarded = rejection(core, program(['if (true) { noise().write(o8) }', 'noise().write(o0)']))
+  assert.equal(guarded.diagnostic?.code, 'L004', String(guarded.message))
+  assert.equal(guarded.diagnostic.location.column, 27)
+  // A surface word used as a plain expression is still range-checked, so the
+  // rejection does not depend on it appearing inside write() or read().
+  const bare = rejection(core, program(['noise().write(o0)', 'let a = o8']))
+  assert.equal(bare.diagnostic?.code, 'L004', String(bare.message))
+  assert.deepEqual(bare.diagnostic.location, { line: 3, column: 9 })
+  // A dotted member ends the ref: `noise().o8` is not an OUTPUT_REF, so it never
+  // reaches the range check and the parser rejects the chain first.
+  const member = rejection(core, program(['noise().write(o0)', 'let a = noise().o8']))
+  assert.equal(member.diagnostic?.code, 'P001', String(member.message))
+})
+
+test('write(none) consumes no output slot and leaves o0..o7 untouched', async () => {
+  const graph = await compile(['noise().write(none)', 'noise().write(o0)'])
+  assert.deepEqual(globalOutputs(graph), ['global_o0'], 'the none target is not an o-surface')
+  for (let i = 0; i < 8; i++) {
+    assert.equal(writersOf(graph, `o${i}`).length, i === 0 ? 1 : 0, `o${i} writer count`)
+  }
+  assert.deepEqual(writersOf(graph, 'o0').map(w => w.inputs.src), ['node_2_out'], 'o0 keeps its own producer')
+  // Alone, write(none) writes no o-surface at all.
+  const alone = await compile(['noise().write(none)'])
+  assert.deepEqual(globalOutputs(alone), [])
+  assert.deepEqual([...alone.textures.keys()], ['node_0_out'])
+})
+
+test('a render surface may be unwritten and stays empty', async () => {
+  const graph = await compile(['noise().write(o0)'], 'o5')
+  assert.equal(graph.renderSurface, 'o5')
+  assert.deepEqual(globalOutputs(graph), ['global_o0'], 'rendering o5 does not create an o5 writer')
+  assert.equal(writersOf(graph, 'o5').length, 0)
+  const empty = await compile([], 'o3')
+  assert.deepEqual(empty.passes, [])
+  assert.deepEqual([...empty.textures.keys()], [])
+})
+
+test('surface whitespace and CRLF line endings do not change the compiled surfaces', async () => {
+  const core = await boot()
+  const baseline = shape(await compile(['noise().write(o7)'], 'o7'))
+  for (const source of [
+    program(['noise().write( o7 )'], 'o7'),
+    'search filter, synth\r\nnoise().write(o7)\r\nrender(o7)',
+    'search filter, synth\r\nnoise().write(o7)\r\nnoise().write(o0)\r\nrender(o7)',
+  ]) {
+    const graph = core.compileGraph(source)
+    assert.equal(graph.renderSurface, 'o7', `render surface: ${JSON.stringify(source)}`)
+    const expected = source.includes('write(o0)') ? ['global_o7', 'global_o0'] : ['global_o7']
+    assert.deepEqual(globalOutputs(graph), expected, `written surfaces: ${JSON.stringify(source)}`)
+    if (!source.includes('o0')) assert.deepEqual(shape(graph), baseline, `same topology: ${JSON.stringify(source)}`)
+  }
+})
+
+test('repeated writes to one surface stay bounded and never fan out', async () => {
+  const lines = Array.from({ length: 20 }, () => 'noise().write(o0)')
+  const graph = await compile(lines)
+  assert.equal(graph.passes.length, 40, 'one producer and one blit per write')
+  for (const pass of graph.passes) {
+    const globals = Object.values(pass.outputs || {}).filter(t => SURFACE.test(t))
+    assert.ok(globals.length <= 1, `${pass.id} writes several output surfaces`)
+    if (globals.length) assert.deepEqual(globals, ['global_o0'])
+  }
+  assert.deepEqual(globalOutputs(graph), Array(20).fill('global_o0'))
+  assert.equal(writersOf(graph, 'o0').length, 20)
+  for (let i = 1; i < 8; i++) assert.equal(writersOf(graph, `o${i}`).length, 0, `o${i} untouched`)
+})
