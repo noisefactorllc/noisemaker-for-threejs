@@ -86,16 +86,45 @@ import { stripShaderComments } from './shader-source.js'
 export { stripVersion, stripShaderComments } from './shader-source.js'
 
 // Component count per GLSL scalar/vector type — for coercing array uniform values to
-// the exact length the uniform expects (see parseUniformSizes).
-const GLSL_UNIFORM_COMPONENTS = {
+// the exact length the uniform expects (see parseUniformSizes). Prototype-free: the
+// lookup is `GLSL_UNIFORM_COMPONENTS[type]`, and on a plain literal an unknown type
+// spelled like an inherited member (`__proto__`, `constructor`) answers with a
+// truthy Object.prototype value, which would be reported as a declared type.
+const GLSL_UNIFORM_COMPONENTS = Object.assign(Object.create(null), {
   float: 1, int: 1, uint: 1, bool: 1,
   vec2: 2, vec3: 3, vec4: 4,
   ivec2: 2, ivec3: 3, ivec4: 4,
   uvec2: 2, uvec3: 3, uvec4: 4,
   bvec2: 2, bvec3: 3, bvec4: 4,
-}
+})
 
 export const DISCRETE_INT_LIMIT = 16777216 // 2^24 exact binary32 integer bound
+
+/**
+ * Read a rounding option from an own property only. Destructuring a defaulted bag
+ * reads through the prototype chain, so a truthy `truncate`/`unsigned` (or a stray
+ * `name`) inherited from Object.prototype or supplied by the caller's prototype
+ * silently switched rounding and diagnostics. A non-object bag carries no options.
+ */
+function ownOption(options, key) {
+  if (options === null || typeof options !== 'object') return undefined
+  return Object.hasOwn(options, key) ? options[key] : undefined
+}
+
+/**
+ * Render the offending uniform's name for a diagnostic, keeping the falsy-name rule
+ * (an empty or absent name adds no quoted placeholder). `String(name)` rather than
+ * interpolation: a Symbol name throws on template interpolation, which replaced the
+ * intended TypeError/RangeError with an unrelated "cannot convert" error and lost the
+ * message entirely.
+ *
+ * Call this only on the throw path: it converts the name, so calling it up front let a
+ * `name` whose `toString` throws replace a successful coercion (2.5 -> 3) with the
+ * caller's error.
+ */
+function uniformLabel(name) {
+  return name ? ` "${String(name)}"` : ''
+}
 
 /**
  * Coerce a discrete integer uniform value to an exact binary32 integer:
@@ -104,22 +133,25 @@ export const DISCRETE_INT_LIMIT = 16777216 // 2^24 exact binary32 integer bound
  * and canonicalizes -0 to +0. Under legacy 1.x shaders (`truncate: true`),
  * keeps WebIDL GLint truncation.
  */
-export function coerceDiscreteInt(value, { truncate = false, unsigned = false, name = '' } = {}) {
+export function coerceDiscreteInt(value, options = {}) {
+  const truncate = Boolean(ownOption(options, 'truncate'))
+  const unsigned = Boolean(ownOption(options, 'unsigned'))
+  const name = ownOption(options, 'name') ?? ''
   if (typeof value === 'boolean') return value ? 1 : 0
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new TypeError(`Integer uniform${name ? ` "${name}"` : ''} must be a finite number`)
+    throw new TypeError(`Integer uniform${uniformLabel(name)} must be a finite number`)
   }
   if (Math.abs(value) >= DISCRETE_INT_LIMIT) {
-    throw new RangeError(`Integer uniform${name ? ` "${name}"` : ''} must satisfy |value| < 2^24`)
+    throw new RangeError(`Integer uniform${uniformLabel(name)} must satisfy |value| < 2^24`)
   }
   const rounded = truncate ? (value | 0) : Math.round(value)
   if (Math.abs(rounded) >= DISCRETE_INT_LIMIT) {
-    throw new RangeError(`Integer uniform${name ? ` "${name}"` : ''} rounds outside |value| < 2^24`)
+    throw new RangeError(`Integer uniform${uniformLabel(name)} rounds outside |value| < 2^24`)
   }
   const canonical = rounded === 0 ? 0 : rounded
   if (unsigned) {
     if (canonical < 0) {
-      throw new RangeError(`Unsigned integer uniform${name ? ` "${name}"` : ''} must be non-negative`)
+      throw new RangeError(`Unsigned integer uniform${uniformLabel(name)} must be non-negative`)
     }
     return canonical >>> 0
   }
@@ -132,7 +164,9 @@ export function coerceDiscreteInt(value, { truncate = false, unsigned = false, n
  * the validator), uses WebIDL ToInt32 truncation only under legacy 1.x shaders,
  * otherwise rounds with JS Math.round and canonicalizes -0 to +0.
  */
-export function roundDiscreteIntForUpload(value, { truncate = false, unsigned = false } = {}) {
+export function roundDiscreteIntForUpload(value, options = {}) {
+  const truncate = Boolean(ownOption(options, 'truncate'))
+  const unsigned = Boolean(ownOption(options, 'unsigned'))
   if (typeof value === 'boolean') return value ? 1 : 0
   const raw = truncate ? (value | 0) : Math.round(value)
   const canonical = raw === 0 ? 0 : raw
@@ -169,6 +203,10 @@ export function canonicalizeFloat(value) {
  * LF, CRLF, and bare-CR sources alike.
  */
 export function parseUniformSizes(source) {
+  // `__proto__` is an own key here, not a prototype edit: plain assignment on an
+  // object literal goes through the prototype setter, so a declared uniform named
+  // `__proto__` was silently dropped. The result stays an ordinary object literal
+  // because callers compare it to `{}` and spread it into program records.
   const sizes = {}
   // `[^\[\]]*` not `[^\]]*`: a nested `[` inside the bracket body made the array
   // group and the trailing `;` fight over the same run of text at every start
@@ -182,7 +220,8 @@ export function parseUniformSizes(source) {
     const [, type, name, isArray] = m
     if (isArray) continue
     const c = GLSL_UNIFORM_COMPONENTS[type]
-    if (c) sizes[name] = c
+    // defineProperty, not `sizes[name] =`: keeps a `__proto__` uniform as an own key.
+    if (c) Object.defineProperty(sizes, name, { value: c, enumerable: true, writable: true, configurable: true })
   }
   return sizes
 }
@@ -192,6 +231,7 @@ export function parseUniformSizes(source) {
  * Skips samplers and array uniforms, matching parseUniformSizes (comments stripped first).
  */
 export function parseUniformTypes(source) {
+  // Same own-key discipline as parseUniformSizes.
   const types = {}
   // Same bracket class as parseUniformSizes (see the quadratic-scan note there).
   const re = /\buniform\s+(?:highp\s+|mediump\s+|lowp\s+)?(\w+)\s+(\w+)\s*(?:(\[[^\[\]]*\])\s*)?;/g
@@ -200,7 +240,9 @@ export function parseUniformTypes(source) {
   while ((m = re.exec(body))) {
     const [, type, name, isArray] = m
     if (isArray) continue
-    if (GLSL_UNIFORM_COMPONENTS[type]) types[name] = type
+    if (GLSL_UNIFORM_COMPONENTS[type]) {
+      Object.defineProperty(types, name, { value: type, enumerable: true, writable: true, configurable: true })
+    }
   }
   return types
 }
