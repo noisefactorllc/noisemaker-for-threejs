@@ -265,6 +265,57 @@ test('a fractional int rounds inside the declared range but never past its top',
 
 // The same inheritance guard the geometry parameter has must hold on the enum-member path, for
 // the names that are most likely to leak: the Object.prototype accessor pair and the probe helpers.
+// The declared upper bound of the int guard is |round(value)| < 2**24. The literal at the bound
+// compiles silently; one step past it is reported as S016 and binds nothing at all — the value
+// is not clamped and no neighbouring choice name is substituted. (The live-update path rejects
+// the same input with a RangeError instead, see test/bundle-uniform-aliases.test.mjs.)
+test('the compile-time integer guard accepts the top bound and rejects one step past it', { skip }, () => {
+  const def = core.getEffect('synth.sacredGeometry').globals.geometry.default
+  const topCompiled = core.compile('search synth\nsacredGeometry(geometry: 16777215).write(o0)\nrender(o0)')
+  assert.equal(stepArgs(topCompiled, 'synth.sacredGeometry').geometry, 16777215, '2**24 - 1 is inside the guard')
+  assert.equal(topCompiled.diagnostics.length, 0, 'the bound itself is not reported')
+  for (const value of [16777216, -16777216]) {
+    const compiled = core.compile(`search synth\nsacredGeometry(geometry: ${value}).write(o0)\nrender(o0)`)
+    const bound = stepArgs(compiled, 'synth.sacredGeometry').geometry
+    assert.equal(bound, def, `${value} falls back to the declared default, not to a choice value`)
+    assert.equal(compiled.diagnostics.length, 1, `${value} is reported exactly once`)
+    assert.equal(compiled.diagnostics[0].code, 'S016', `${value} is an integer-bound error`)
+    assert.ok(String(compiled.diagnostics[0].message).includes(String(value)), `${value} is named in the diagnostic`)
+  }
+})
+
+// The guard is applied to the *rounded* argument, so the accept/reject frontier sits on a half
+// step, and it is asymmetric: 16777215.4 rounds down inside the bound, 16777215.5 rounds up onto
+// 16777216 and is rejected; on the negative side -16777215.5 rounds to -16777215 (inside) while
+// -16777215.6 rounds away to -16777216 (rejected). The rejected input binds the default and is
+// reported once, exactly as the literal one step past the bound is.
+test('the integer guard straddles the rounding half-step on both signs', { skip }, () => {
+  const def = core.getEffect('synth.sacredGeometry').globals.geometry.default
+  for (const [value, expected] of [[16777215.4, 16777215], [-16777215.5, -16777215]]) {
+    const compiled = core.compile(`search synth\nsacredGeometry(geometry: ${value}).write(o0)\nrender(o0)`)
+    assert.equal(stepArgs(compiled, 'synth.sacredGeometry').geometry, expected, `${value} rounds inside the bound`)
+    assert.equal(compiled.diagnostics.length, 0, `${value} is not reported`)
+  }
+  for (const value of [16777215.5, -16777215.6]) {
+    const compiled = core.compile(`search synth\nsacredGeometry(geometry: ${value}).write(o0)\nrender(o0)`)
+    assert.equal(stepArgs(compiled, 'synth.sacredGeometry').geometry, def, `${value} rounds outside the bound and binds nothing`)
+    assert.equal(compiled.diagnostics.length, 1, `${value} is reported exactly once`)
+    assert.equal(compiled.diagnostics[0].code, 'S016', `${value} is an integer-bound error`)
+  }
+})
+
+// Case sensitivity is not specific to the int choice: the enum-member path is exact too, so the
+// capitalised spelling is an unknown member rather than a silent fallback to `a`.
+test('an enum member is matched case-sensitively', { skip }, () => {
+  const lower = core.compile('search synth, filter\nsacredGeometry().channel(channel: a).write(o0)\nrender(o0)')
+  assert.equal(lower.diagnostics.length, 0, 'the declared lowercase spelling is not reported')
+  assert.equal(stepArgs(lower, 'filter.channel').channel, 3, 'a is the alpha member')
+  const upper = core.compile('search synth, filter\nsacredGeometry().channel(channel: A).write(o0)\nrender(o0)')
+  assert.equal(stepArgs(upper, 'filter.channel').channel, 0, 'A is not a member; the default stays')
+  assert.ok(upper.diagnostics.length > 0, 'the undeclared spelling must be reported')
+  assert.match(String(upper.diagnostics[0].message), /Unknown value/)
+})
+
 test('Object.prototype member names never resolve as enum members', { skip }, () => {
   for (const name of ['valueOf', 'toString', 'constructor', '__proto__', 'prototype', 'hasOwnProperty', 'isPrototypeOf']) {
     const compiled = core.compile(`search synth, filter\nsacredGeometry().channel(channel: ${name}).write(o0)\nrender(o0)`)

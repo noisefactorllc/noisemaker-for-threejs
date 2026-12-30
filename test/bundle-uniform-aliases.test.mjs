@@ -42,6 +42,9 @@ function build (source = DSL) {
   const renderer = Object.create(core.CanvasRenderer.prototype)
   renderer._pipeline = { graph, broadcastChainScopedParam () {} }
   renderer._currentDsl = source
+  // `applyParameterValues` reads `this._uniformBindings.size` before it syncs, so a renderer
+  // built outside the lifecycle must carry the empty binding map that the constructor installs.
+  renderer._uniformBindings = new Map()
   const init = graph.passes.find(p => p.effectKey === 'render.pointsEmit' && 'layoutMode' in (p.uniforms || {}))
   return { renderer, graph, init }
 }
@@ -284,6 +287,87 @@ test('a pass whose alias map is valid but whose uniforms are missing is skipped'
   renderer.applyStepParameterValues({ step_1: { layout: 3 } })
   assert.equal(init.uniforms.layoutMode, 3)
   assert.ok(graph.passes.includes(init))
+})
+
+// The effect match is `instance` identity, not the namespace string: a descriptor naming the
+// right instance but the wrong namespace still writes that instance's own passes, and one that
+// names an instance the pass does not belong to writes nothing. Both sides are pinned here so
+// the "its own effect only" title above cannot pass on the alias-plant alone.
+test('the effect match is by instance identity, so the namespace field is advisory', () => {
+  const { renderer, init } = build()
+  renderer._uniformBindings = new Map()
+  renderer.applyParameterValues({ namespace: 'synth', instance: core.getEffect('render.pointsEmit') }, { layout: 2 })
+  assert.equal(init.uniforms.layout, 2, 'the instance matches, so the write lands')
+  assert.equal(init.uniforms.layoutMode, 2)
+  // A descriptor for a pass this effect does not own is a no-op on both names.
+  const other = build()
+  other.renderer._uniformBindings = new Map()
+  other.renderer.applyParameterValues({ namespace: 'render', instance: core.getEffect('render.pointsRender') }, { layout: 5 })
+  assert.equal(other.init.uniforms.layoutMode, 0)
+  assert.equal(other.init.uniforms.layout, 0)
+})
+
+// The `_varRef` deferral asserted for the step path above holds on the direct path too.
+test('a live $-var reference defers on applyParameterValues as well', () => {
+  const { renderer, init } = build()
+  assert.doesNotThrow(() => renderer.applyParameterValues({ instance: core.getEffect('render.pointsEmit') }, { layout: { _varRef: true } }))
+  assert.equal(init.uniforms.layout, 0)
+  assert.equal(init.uniforms.layoutMode, 0)
+})
+
+// A *valid* alias map is the one case that may create the shader uniform when the pass's map
+// lacks it — the opposite of the malformed-map rule that nothing is ever invented.
+test('a valid alias creates the shader uniform when the pass map lacks it', () => {
+  const { renderer, init } = build()
+  delete init.uniforms.layoutMode
+  renderer.applyStepParameterValues({ step_1: { layout: 3 } })
+  assert.equal(init.uniforms.layout, 3)
+  assert.equal(Object.hasOwn(init.uniforms, 'layoutMode'), true, 'the alias target is materialised')
+  assert.equal(init.uniforms.layoutMode, 3)
+})
+
+// The step path's guard trips on the *rounded* value, so the frontier is a half step above the
+// bound, not the bound itself: 16777215.4 rounds back inside and writes, 16777215.5 rounds up
+// onto 2**24 and throws; -16777215.5 rounds to -16777215 (inside) while -16777215.6 rounds to
+// -16777216 and throws. The direct path must reject the same frontier identically.
+test('both write paths share the rounded half-step frontier of the integer guard', () => {
+  for (const [value, expected] of [[16777215.4, 16777215], [-16777215.5, -16777215]]) {
+    const step = build()
+    step.renderer.applyStepParameterValues({ step_1: { layout: value } })
+    assert.equal(step.init.uniforms.layout, expected, `step path: ${value} rounds inside`)
+    assert.equal(step.init.uniforms.layoutMode, expected)
+    const direct = build()
+    direct.renderer.applyParameterValues({ instance: core.getEffect('render.pointsEmit') }, { layout: value })
+    assert.equal(direct.init.uniforms.layout, expected, `direct path: ${value} rounds inside`)
+    assert.equal(direct.init.uniforms.layoutMode, expected)
+  }
+  for (const value of [16777215.5, -16777215.6]) {
+    const { renderer, init } = build()
+    renderer.applyStepParameterValues({ step_1: { layout: 3 } })
+    assert.throws(() => renderer.applyStepParameterValues({ step_1: { layout: value } }), RangeError, String(value))
+    assert.equal(init.uniforms.layout, 3, `step path: ${value} leaves the last good value`)
+    assert.equal(init.uniforms.layoutMode, 3, String(value))
+    assert.throws(() => renderer.applyParameterValues({ instance: core.getEffect('render.pointsEmit') }, { layout: value }), RangeError, String(value))
+    assert.equal(init.uniforms.layoutMode, 3, `direct path: ${String(value)}`)
+  }
+})
+
+// Alias entries are read as *own* string properties: an inherited entry, an array, `false` and `0`
+// are all non-aliases, so nothing is invented — the same rule as the malformed shapes above, on
+// the values JSON cannot express.
+test('only own string alias entries are honoured', () => {
+  const shapes = [
+    { layoutMode: 0 }, { layoutMode: false }, { layoutMode: ['layout'] },
+    Object.create({ layoutMode: 'layout' })
+  ]
+  for (const aliases of shapes) {
+    const { renderer, init } = build()
+    init.uniformAliases = aliases
+    delete init.uniforms.layoutMode
+    assert.doesNotThrow(() => renderer.applyStepParameterValues({ step_1: { layout: 3 } }))
+    assert.equal(init.uniforms.layout, 3, String(aliases.layoutMode))
+    assert.equal(Object.hasOwn(init.uniforms, 'layoutMode'), false, `${String(aliases.layoutMode)} is not an alias`)
+  }
 })
 
 test('the alias map read never mutates the shared effect definition', () => {
