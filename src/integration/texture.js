@@ -84,8 +84,14 @@ export class NoisemakerTexture {
 
   /** Advance one frame at normalized time t (0..1) and refresh the output texture. */
   update(t = 0) {
+    // Before compile() or after dispose() there is nothing to advance; callers drive
+    // update() from an animation loop that outlives the pipeline.
+    if (!this.pipeline) return
+    // A NaN/Infinity time from a stalled clock would stick in the program's uniforms;
+    // a non-number (a string, an object) is not a time at all. Draw at t=0 instead.
+    const time = typeof t === 'number' && Number.isFinite(t) ? t : 0
     withRendererState(this.renderer, () => {
-      this.pipeline.render(t)
+      this.pipeline.render(time)
       const src = this.pipeline.backend.getPresentedTexture()
       if (src) this.pipeline.backend.blitToTarget(src, this.outputRT)
     })
@@ -112,14 +118,17 @@ export class NoisemakerTexture {
     const keys = this.pipeline?.graph?.elementKeys
     if (!keys || !Object.hasOwn(keys, elementId)) return null
     const state = keys[elementId]?.state
-    return state && Object.hasOwn(state, name) ? state[name] : null
+    // An entry without state, or one holding an undefined slot, has no key to report.
+    if (!state || typeof state !== 'object' || !Object.hasOwn(state, name)) return null
+    return state[name] ?? null
   }
 
   /** Own state keys for one compiled step index (`step.temp`), or null. */
   stateKeysOf(stepIndex) {
     const keys = this.pipeline?.graph?.stepStateKeys
     if (!keys || !Object.hasOwn(keys, stepIndex)) return null
-    return { ...keys[stepIndex].state }
+    const state = keys[stepIndex]?.state
+    return state && typeof state === 'object' ? { ...state } : null
   }
 
   /** Move live state from one key to another in the running pipeline. */

@@ -399,14 +399,17 @@ export class NoisemakerCanvas {
     const keys = this.pipeline?.graph?.elementKeys
     if (!keys || !Object.hasOwn(keys, elementId)) return null
     const state = keys[elementId]?.state
-    return state && Object.hasOwn(state, name) ? state[name] : null
+    // An entry without state, or one holding an undefined slot, has no key to report.
+    if (!state || typeof state !== 'object' || !Object.hasOwn(state, name)) return null
+    return state[name] ?? null
   }
 
   /** Own state keys for one compiled step index (`step.temp`), or null. */
   stateKeysOf(stepIndex) {
     const keys = this.pipeline?.graph?.stepStateKeys
     if (!keys || !Object.hasOwn(keys, stepIndex)) return null
-    return { ...keys[stepIndex].state }
+    const state = keys[stepIndex]?.state
+    return state && typeof state === 'object' ? { ...state } : null
   }
 
   /** Move live state from one key to another in the running pipeline. */
