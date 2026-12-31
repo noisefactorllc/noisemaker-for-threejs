@@ -1328,3 +1328,87 @@ test('every structural field is stable across recompiles of a multi-output progr
   const differing = Object.keys(first).filter((key) => key !== 'compiledAt' && JSON.stringify(first[key]) !== JSON.stringify(second[key]))
   assert.deepEqual(differing, [], 'only compiledAt may differ between two compiles of the same source')
 })
+
+// A non-string source is a programming error, not a program text: it must be rejected
+// before lexing rather than coerced (String(null) would lex as 'null' and report a
+// misleading parser error far from the real mistake).
+test('compileGraph rejects a non-string source with a TypeError', { skip }, () => {
+  for (const bad of [null, undefined, 42, true, { source: 'search synth' }, ['search synth']]) {
+    assert.throws(
+      () => eng.compileGraph(bad),
+      (err) => {
+        assert.ok(err instanceof TypeError, `expected TypeError for ${String(bad)}`)
+        assert.match(err.message, /must be a string/)
+        return true
+      },
+    )
+  }
+})
+
+// Empty and comment-only text carry no `search` directive, so they fail in the parser
+// rather than producing an empty graph. Both forms reach the same diagnostic, which
+// keeps an accidental empty string from looking like a valid no-op program.
+test('empty, whitespace-only, and comment-only sources fail to parse', { skip }, () => {
+  for (const source of ['', '   \n\t \n', '\n\n', '// nothing here', '/* block */']) {
+    assert.throws(
+      () => eng.compileGraph(source),
+      (err) => {
+        assert.ok(err instanceof SyntaxError, `expected SyntaxError for ${JSON.stringify(source)}`)
+        assert.match(err.message, /search/)
+        return true
+      },
+    )
+  }
+})
+
+// Every line-ending convention reaches the same graph, and trailing blank lines are not
+// a statement: a source that differs only in line structure must not change pass
+// identity. Bare CR matters because some editors and legacy exporters write it alone.
+test('line-ending and trailing-blank-line variants compile to the same graph', { skip }, () => {
+  const body = 'search synth\nsolid(color: [0.1, 0.2, 0.3]).write(o0)\nrender(o0)'
+  const reference = eng.compileGraph(body)
+  for (const variant of [
+    body.replaceAll('\n', '\r\n'),
+    body.replaceAll('\n', '\r'),
+    `${body}\n\n\n`,
+    `\n\n${body}`,
+  ]) {
+    const graph = eng.compileGraph(variant)
+    assert.deepEqual(
+      graph.passes.map((pass) => pass.outputs.color),
+      reference.passes.map((pass) => pass.outputs.color),
+    )
+    assert.equal(graph.renderSurface, reference.renderSurface)
+  }
+})
+
+// No explicit `render(...)` leaves the last written surface as the render target rather
+// than an undefined one, and a render of a surface that was never written is still a
+// well-formed target (the graph does not silently retarget it to a written output).
+test('an implicit or unwritten render surface is still reported verbatim', { skip }, () => {
+  const implicit = eng.compileGraph('search synth\nsolid(color: [1, 0.5, 0]).write(o0)')
+  assert.equal(implicit.renderSurface, 'o0')
+  assert.deepEqual(implicit.passes.map((pass) => pass.outputs.color), ['node_0_out', 'global_o0'])
+
+  const unwritten = eng.compileGraph('search synth\nsolid(color: [1, 0.5, 0]).write(o0)\nrender(o5)')
+  assert.equal(unwritten.renderSurface, 'o5', 'the requested surface is not rewritten to o0')
+  assert.deepEqual(unwritten.passes.map((pass) => pass.outputs.color), ['node_0_out', 'global_o0'])
+})
+
+// A byte-order mark ahead of the first directive is not skipped: it is reported as an
+// unexpected character at 1:1 instead of being silently stripped, so a BOM saved by an
+// editor surfaces at its real location instead of shifting every later column by one.
+// The rejection is a lexer diagnostic (L001), not a parser one.
+test('a leading byte-order mark is reported at line 1 column 1', { skip }, () => {
+  assert.throws(
+    () => eng.compileGraph('\uFEFFsearch synth\nsolid().write(o0)\nrender(o0)'),
+    (err) => {
+      assert.ok(err instanceof SyntaxError)
+      assert.equal(err.diagnostic?.stage, 'lexer')
+      assert.equal(err.diagnostic?.code, 'L001')
+      assert.deepEqual(err.diagnostic?.location, { line: 1, column: 1 })
+      assert.deepEqual(err.diagnostic?.span, { start: 0, end: 1 })
+      return true
+    },
+  )
+})
