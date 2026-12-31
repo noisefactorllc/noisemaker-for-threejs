@@ -1,11 +1,14 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
 import { createServer } from 'node:http'
-import { createReadStream, existsSync, statSync } from 'node:fs'
-import { dirname, extname, join, resolve } from 'node:path'
+import { once } from 'node:events'
+import { createReadStream, statSync } from 'node:fs'
+import { basename, dirname, extname, join, resolve } from 'node:path'
+import { Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { chromium } from '@playwright/test'
 import { chromiumLaunchArgs } from '../parity/launch-args.mjs'
+import { resolveRequestFile } from '../parity/static-handler.mjs'
 
 // Port of upstream shaders/tests/test_height_grid_orientation.mjs (noisemaker
 // dacd2b8c..75027859: 75027859 "give the height grid the proportions of the frame")
@@ -19,9 +22,13 @@ import { chromiumLaunchArgs } from '../parity/launch-args.mjs'
 // the upstream test does. The adapter executes the served bundle verbatim, so a
 // served engine without the fix fails the wide and tall frames.
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+// `.mjs` is served the same way the parity drivers serve it (pass-test.mjs,
+// screenshot.mjs, timeseries.mjs): without it extname() falls through to
+// application/octet-stream and a module request is refused by MIME checking.
 const mime = {
   '.html': 'text/html',
   '.js': 'text/javascript',
+  '.mjs': 'text/javascript',
   '.json': 'application/json',
 }
 
@@ -111,14 +118,25 @@ const TEST_PAGE = `<!doctype html>
 </html>`
 
 function requestHandler (request, response) {
-  const requestPath = decodeURIComponent(request.url.split('?')[0])
-  if (requestPath === '/__height_grid_test__.html') {
+  if (request.url.split('?')[0] === '/__height_grid_test__.html') {
     response.setHeader('Content-Type', 'text/html')
     response.end(TEST_PAGE)
     return
   }
-  const path = join(repoRoot, requestPath)
-  if (!path.startsWith(repoRoot) || !existsSync(path) || !statSync(path).isFile()) {
+  serveFile(request.url, response).catch(() => {
+    response.statusCode = 404
+    response.end('not found')
+  })
+}
+
+// Resolve a request through the shared segment-safe resolver: the decode must not
+// throw (a malformed escape such as `/%zz` would otherwise abort the handler),
+// containment is a path-segment comparison so a sibling such as `/work-evil/...`
+// is never served, and the containment check precedes every stat/stream.
+async function serveFile (url, response) {
+  const path = resolveRequestFile(repoRoot, url)
+  const stat = path ? statOrNull(path) : null
+  if (!stat || !stat.isFile()) {
     response.statusCode = 404
     response.end('not found')
     return
@@ -128,6 +146,38 @@ function requestHandler (request, response) {
 }
 
 class EnvironmentUnavailable extends Error {}
+
+// The page imports three (via its importmap) and src/engine-browser.js, which
+// statically imports the git-ignored vendor/noisemaker/ cache. Neither is present
+// in a bare offline checkout: the module graph then fails to evaluate,
+// `window.__nm_ready` is never set, and the only symptom is a 30s
+// waitForFunction timeout that reads like a proportions regression. Check the two
+// exact files the page's imports resolve through and name the absent one instead.
+const PAGE_IMPORTS = [
+  ['vendor/noisemaker/noisemaker-shaders-core.esm.js', 'vendor/noisemaker is not fetched (run: bash vendor/fetch.sh)'],
+  ['node_modules/three/build/three.module.js', 'three is not installed (npm install resolves the peer dependency)'],
+]
+
+function missingDependency () {
+  for (const [path, message] of PAGE_IMPORTS) {
+    if (!isFile(join(repoRoot, path))) return message
+  }
+  return null
+}
+
+function isFile (path) {
+  return Boolean(statOrNull(path)?.isFile())
+}
+
+// statSync throws for a missing file (ENOENT) and for a meme-length or
+// NUL-containing name; every caller here wants "no stat" for all of those.
+function statOrNull (path) {
+  try {
+    return statSync(path)
+  } catch {
+    return null
+  }
+}
 
 function isEnvironmentUnavailable (error) {
   if (error instanceof EnvironmentUnavailable) return true
@@ -231,6 +281,12 @@ test('heightGrid seen from above shows its image as authored, in the frame\'s pr
   let port
   let browser
   try {
+    const missing = missingDependency()
+    if (missing) {
+      process.stderr.write(`[SKIP] heightGrid proportions browser test: ${missing}\n`)
+      t.skip(missing)
+      return
+    }
     try {
       ({ server, port } = await startServer())
       browser = await chromium.launch({ headless: true, args: chromiumLaunchArgs(), timeout: 30000 })
@@ -289,4 +345,86 @@ test('heightGrid seen from above shows its image as authored, in the frame\'s pr
     if (browser) await browser.close()
     if (server) await new Promise(resolveClose => server.close(resolveClose))
   }
+})
+
+// Offline: the page server's request boundary, with no browser and no vendored
+// engine. Two defects used to live here and neither is reachable from the
+// browser test above when the engine is absent. An unguarded
+// decodeURIComponent() threw URIError inside the request handler on a malformed
+// escape, and a bare `path.startsWith(repoRoot)` test admitted a sibling
+// directory whose name extends the root's name. Both are pinned against the
+// shipped handler: it must answer 404 and keep serving.
+class RecordingResponse extends Writable {
+  constructor () {
+    super()
+    this.statusCode = 200
+    this.data = []
+    this.headers = {}
+  }
+
+  setHeader (name, value) { this.headers[name.toLowerCase()] = value; return this }
+
+  _write (chunk, _encoding, done) { this.data.push(Buffer.from(chunk)); done() }
+
+  get body () { return Buffer.concat(this.data).toString() }
+}
+
+async function dispatch (url) {
+  const response = new RecordingResponse()
+  const finished = once(response, 'finish')
+  requestHandler({ url }, response)
+  await finished
+  return response
+}
+
+// Bounded on purpose: a request that neither throws nor ends its response would
+// otherwise leave the runner waiting on 'finish' forever, and a runner with no
+// exit code reads like an infrastructure failure instead of a defect.
+test('the page server refuses escapes and malformed decodes without throwing', { timeout: 60000 }, async () => {
+  // `/..%2f` keeps the escape inside one segment, so the client cannot normalize
+  // it away and the handler sees it verbatim: this is the form that matters.
+  const refused = [
+    '/../outside.txt',
+    '/..%2foutside.txt',
+    '/%2e%2e%2foutside.txt',
+    '/sub/../../outside.txt',
+    '/%zz',
+    '/%',
+    '/a%00b',
+    '/nope.txt',
+    '/',
+  ]
+  for (const url of refused) {
+    const response = await dispatch(url)
+    assert.equal(response.statusCode, 404, `${url} is refused`)
+  }
+
+  // A name-prefix sibling is outside the root even though it shares the prefix;
+  // pin the precondition so the 404 above cannot pass on a spelling that never
+  // resolved outside in the first place.
+  const sibling = resolve(resolve(repoRoot, '..'), `${basename(repoRoot)}-sibling`, 'leak.txt')
+  assert.equal(sibling.startsWith(repoRoot), true, 'precondition: a bare prefix test admits the sibling')
+  assert.equal(resolveRequestFile(repoRoot, `/..%2f${basename(repoRoot)}-sibling/leak.txt`), null)
+
+  // The handler still serves its own files, so the refusals above are not a
+  // blanket deny that would also break the page.
+  const served = await dispatch('/test/height-grid-proportions.test.mjs')
+  assert.equal(served.statusCode, 200)
+  assert.match(served.headers['content-type'], /javascript/)
+  assert.match(served.body, /heightGrid/)
+
+  // The document route is answered before any path resolution, and it now takes
+  // the raw url: a page request must still reach its html, and a query string
+  // must not be able to turn the route off.
+  const page = await dispatch('/__height_grid_test__.html?cache=0')
+  assert.equal(page.statusCode, 200)
+  assert.equal(page.headers['content-type'], 'text/html')
+  assert.match(page.body, /__nm_height_grid/)
+  assert.doesNotMatch(page.body, /not found/)
+
+  // A module request carrying a query is still served, and still as a module:
+  // the browser fetches the page's imports this way once a cache buster is used.
+  const moduleQuery = await dispatch('/test/height-grid-proportions.test.mjs?v=1')
+  assert.equal(moduleQuery.statusCode, 200)
+  assert.match(moduleQuery.headers['content-type'], /javascript/)
 })
