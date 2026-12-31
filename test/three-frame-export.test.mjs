@@ -1,6 +1,8 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
-import { bootEngine } from '../vendor/engine.mjs'
+// A plain checkout has no vendor/noisemaker/ cache (git-ignored, fetched by vendor/fetch.sh);
+// this boots the committed export-kit engine in its place so FrameExportQueue is the real one.
+import { bootEngine } from './support/offline-canvas-engine.mjs'
 
 const { core } = await bootEngine()
 
@@ -202,6 +204,35 @@ test('Three frame export rejects invalid descriptors and missing Three texture h
   assert.match(errors.at(-1), /texture source not found/i)
   assert.equal(queue.available, true)
   queue.close()
+})
+
+test('descriptor axis limit is inclusive and the byte cap rejects oversized extents', async () => {
+  const { ThreeFrameExportAdapter } = await import('../src/backend/three-frame-export.js')
+  const extent = (width, height) => ({ ...descriptor(), width, height })
+
+  const capped = makeBackend()
+  capped.backend.capabilities = { maxTextureSize: 4096 }
+  const cappedAdapter = new ThreeFrameExportAdapter(capped.backend)
+  assert.equal(cappedAdapter.createSlot(0, extent(4096, 2)).width, 4096)
+  assert.throws(() => cappedAdapter.createSlot(0, extent(4097, 2)), /texture size limit of 4096/)
+  assert.throws(() => cappedAdapter.createSlot(0, extent(2, 4097)), /texture size limit of 4096/)
+
+  // A missing or non-integer cap falls back to the documented 2048 floor, not to "no limit".
+  for (const maxTextureSize of [undefined, 4096.5, 0]) {
+    const uncapped = makeBackend()
+    if (maxTextureSize !== undefined) uncapped.backend.capabilities = { maxTextureSize }
+    const adapter = new ThreeFrameExportAdapter(uncapped.backend)
+    assert.equal(adapter.createSlot(0, extent(2048, 2)).width, 2048)
+    assert.throws(() => adapter.createSlot(0, extent(2049, 2)), /texture size limit of 2048/)
+  }
+
+  // 16384x16384 fits a large axis but would allocate 1 GiB of staging memory.
+  const wide = makeBackend()
+  wide.backend.capabilities = { maxTextureSize: 16384 }
+  assert.throws(
+    () => new ThreeFrameExportAdapter(wide.backend).createSlot(0, extent(16384, 16384)),
+    /too large/,
+  )
 })
 
 test('renderer reset failures clean configuration resources and leave enqueue slots reusable', async () => {
