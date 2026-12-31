@@ -1,24 +1,10 @@
-import { test, after } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
-import { bootEngine } from '../vendor/engine.mjs'
+// A plain checkout has neither `three` nor the git-ignored vendor/ cache; this boots the
+// committed export-kit engine in their place so compileGraph is the real parser/compiler.
+import { bootEngine } from './support/offline-canvas-engine.mjs'
 
 await bootEngine()
-
-const originalFetch = globalThis.fetch
-globalThis.fetch = async (url) => {
-  const data = await readFile(fileURLToPath(String(url)), 'utf8')
-  return {
-    ok: true,
-    status: 200,
-    json: async () => JSON.parse(data),
-    text: async () => data,
-  }
-}
-after(() => {
-  globalThis.fetch = originalFetch
-})
 
 const { NoisemakerCanvas } = await import('../src/integration/canvas.js')
 

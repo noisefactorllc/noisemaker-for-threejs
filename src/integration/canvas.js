@@ -199,10 +199,20 @@ export class NoisemakerCanvas {
       const previousRenderer = this.renderer
       this._isDisposed = false
       try {
-        if (wasDisposed && !this._isContextLost && !this.canvas.getContext('webgl2')?.isContextLost()) {
-          // A disposed renderer cannot build again; the canvas's live context
-          // can. A lost context is replaced on a fresh canvas in _compile.
-          this.renderer = this._createRenderer(this.canvas)
+        // `isContextLost` is not part of the context object's contract everywhere (test
+        // doubles, minimal WebGL2 shims): reading it unguarded made a revive that should
+        // rebuild a renderer throw a TypeError instead. Only a context that reports itself
+        // lost blocks the rebuild; a missing method, like a missing context, does not.
+        if (wasDisposed && !this._isContextLost) {
+          if (this.canvas.getContext('webgl2')?.isContextLost?.()) {
+            // A lost context cannot host a renderer, and a lost one that never fired
+            // its event is not in _isContextLost yet. Mark it so _compile replaces the
+            // canvas instead of attaching a pipeline to the renderer dispose() closed.
+            this._isContextLost = true
+          } else {
+            // A disposed renderer cannot build again; the canvas's live context can.
+            this.renderer = this._createRenderer(this.canvas)
+          }
         }
         return await this._compile(dsl)
       } catch (error) {

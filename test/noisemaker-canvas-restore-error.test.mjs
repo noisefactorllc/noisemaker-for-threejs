@@ -1,24 +1,10 @@
-import { test, after } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
-import { bootEngine } from '../vendor/engine.mjs'
+// A plain checkout has neither `three` nor the git-ignored vendor/ cache; this boots the
+// committed export-kit engine in their place so compileGraph is the real parser/compiler.
+import { bootEngine } from './support/offline-canvas-engine.mjs'
 
 await bootEngine()
-
-const originalFetch = globalThis.fetch
-globalThis.fetch = async (url) => {
-  const data = await readFile(fileURLToPath(String(url)), 'utf8')
-  return {
-    ok: true,
-    status: 200,
-    json: async () => JSON.parse(data),
-    text: async () => data,
-  }
-}
-after(() => {
-  globalThis.fetch = originalFetch
-})
 
 const { NoisemakerCanvas } = await import('../src/integration/canvas.js')
 
@@ -121,6 +107,91 @@ test('NoisemakerCanvas._handleContextRestored catches recovery failures without 
     nc?.dispose()
     process.off('unhandledRejection', onUnhandled)
     console.error = origConsoleError
+    NoisemakerCanvas.prototype._createRenderer = origCreateRenderer
+  }
+})
+
+test('NoisemakerCanvas.compile revives after dispose when the context reports no isContextLost', async () => {
+  const origCreateRenderer = NoisemakerCanvas.prototype._createRenderer
+  const created = []
+  NoisemakerCanvas.prototype._createRenderer = function (canvas) {
+    created.push(canvas)
+    return makeFakeRenderer(canvas)
+  }
+
+  let nc = null
+  try {
+    const canvas = makeCanvas()
+    // A minimal WebGL2 context: it can create the canvas's context but does not
+    // implement isContextLost(). Reading that method unguarded threw a TypeError
+    // out of compile() before any rebuild was attempted.
+    delete canvas.getContext('webgl2').isContextLost
+
+    nc = new NoisemakerCanvas(canvas)
+    await nc.compile('search synth\nnoise().write(o0)')
+    nc.dispose()
+    assert.equal(nc._isDisposed, true)
+
+    await nc.compile('search synth\nnoise().write(o0)')
+    assert.equal(nc._isDisposed, false)
+    assert.ok(nc.pipeline !== null)
+    // The revive replaced the disposed renderer rather than reusing it.
+    assert.equal(created.length, 2)
+  } finally {
+    nc?.dispose()
+    NoisemakerCanvas.prototype._createRenderer = origCreateRenderer
+  }
+})
+
+test('NoisemakerCanvas.compile revives onto a fresh canvas when the disposed context reports lost', async () => {
+  const origCreateRenderer = NoisemakerCanvas.prototype._createRenderer
+  const created = []
+  NoisemakerCanvas.prototype._createRenderer = function (canvas) {
+    const renderer = makeFakeRenderer(canvas)
+    let disposed = false
+    created.push({ canvas, renderer, isDisposed: () => disposed })
+    renderer.dispose = () => { disposed = true }
+    return renderer
+  }
+
+  let nc = null
+  try {
+    const canvas = makeCanvas()
+    const ctx = canvas.getContext('webgl2')
+    nc = new NoisemakerCanvas(canvas)
+    await nc.compile('search synth\nnoise().write(o0)')
+    nc.dispose()
+
+    // The context is lost but its event never fired, so _isContextLost is
+    // still false. Reviving must not build on the renderer dispose() closed.
+    ctx.isContextLost = () => true
+    // A revive on a lost context must settle (the fresh canvas takes a context at
+    // once), so bound it: a hang here would otherwise pass a guarded assertion.
+    // The timer is cleared so a fast revive does not hold the suite open.
+    let watchdog
+    await assert.doesNotReject(
+      Promise.race([
+        nc.compile('search synth\nnoise().write(o0)'),
+        new Promise((resolve, reject) => {
+          watchdog = setTimeout(() => reject(new Error('the revive did not settle')), 5000)
+        }),
+      ]),
+    )
+    clearTimeout(watchdog)
+
+    assert.equal(nc._isDisposed, false)
+    assert.equal(nc._isContextLost, false, 'the revive must not leave the canvas marked lost')
+    assert.notEqual(nc.canvas, canvas, 'the lost context is replaced on a fresh canvas')
+    assert.ok(nc.pipeline !== null, 'the revive must build a pipeline')
+    // The pipeline is built for the current renderer, not the one dispose() closed.
+    const current = created[created.length - 1]
+    assert.deepEqual(created.map((entry) => entry.canvas), [canvas, nc.canvas])
+    assert.equal(current.canvas, nc.canvas)
+    assert.equal(nc.renderer, current.renderer)
+    assert.equal(current.isDisposed(), false, 'the pipeline must not attach to a disposed renderer')
+    assert.equal(created[0].isDisposed(), true, 'the disposed renderer stays closed')
+  } finally {
+    nc?.dispose()
     NoisemakerCanvas.prototype._createRenderer = origCreateRenderer
   }
 })
