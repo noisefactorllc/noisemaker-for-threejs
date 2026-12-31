@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { Texture } from 'three'
+import { installOfflineEngine } from './support/offline-engine.mjs'
+
+// Hooks first: ESM hoists static imports above the call below, so `three` and the
+// backend are imported dynamically afterwards.
+installOfflineEngine()
+
+const { Texture } = await import('three')
 
 globalThis.HTMLElement = globalThis.HTMLElement || class {}
 globalThis.customElements = globalThis.customElements || {

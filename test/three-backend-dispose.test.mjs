@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import * as THREE from 'three'
+import { installOfflineEngine } from './support/offline-engine.mjs'
+
+// Resolve hooks must exist before `three` and the backend are imported; ESM hoists
+// static imports above this call, so both are imported dynamically instead.
+installOfflineEngine()
+
+const THREE = await import('three')
 
 globalThis.HTMLElement = globalThis.HTMLElement || class {}
 globalThis.customElements = globalThis.customElements || {
