@@ -165,6 +165,11 @@ function fitVec(value, comps) {
 // `vec4 data[]` array, so we drive the binding by hand on the GL context three owns.
 const UBO_COMPONENT_OFFSET = { x: 0, y: 4, z: 8, w: 12 }
 
+// Stand-in for a pass that declares a uniform block but packs no values, so the
+// packers emit their zero-filled block instead of reading `uniforms[name]` off
+// undefined. Frozen: nothing may write through it.
+const EMPTY_UNIFORMS = Object.freeze(Object.create(null))
+
 // media()'s image input: `imageTex_step_<N>` (unkeyed) or `id_<key>@<op>_imageTex`
 // (keyed by `_id:`). media() samples it top row first, the way the reference engine's
 // media upload passes it (flipY: false), so an upload to it with no flipY option keeps
@@ -448,8 +453,11 @@ export class ThreeBackend extends Backend {
   }
 
   // --- texture management ---
-  createTexture(id, spec) {
+  createTexture(id, spec = {}) {
     if (this.textures.has(id)) this.destroyTexture(id)
+    // A missing or non-object spec (a caller that measured the surface elsewhere)
+    // must not crash on `spec.width`; fall through to the 1x1 default below.
+    if (spec === null || typeof spec !== 'object') spec = {}
     // Pipeline sizes come from uniforms/canvas measurements; a 0 or non-finite value
     // would build a 0x0 (or NaN) render target and log2(NaN) mip levels. Allocate 1x1
     // instead of throwing so the frame still runs.
@@ -502,6 +510,9 @@ export class ThreeBackend extends Backend {
   // leave Three's active target, texture units and viewport untouched.
   generateMipmaps(ids) {
     const gl = this.gl
+    // Only an array names textures; a missing or malformed list is a no-op instead
+    // of a TypeError before the first blit.
+    if (!Array.isArray(ids)) return
     for (const id of ids) {
       const info = this.textures.get(id)
       if (!info?.mipmaps || !info.target || info.is3D) continue
@@ -657,7 +668,7 @@ export class ThreeBackend extends Backend {
         const u = this.textures.get(unscoped)
         if (u) return u.texture
       }
-      const surf = ownSurface(state.surfaces, globalName)
+      const surf = ownSurface(state?.surfaces, globalName)
       if (surf) return surf.texture
       return null
     }
@@ -670,7 +681,7 @@ export class ThreeBackend extends Backend {
     let outputId = pass.outputs?.color ?? Object.values(pass.outputs || {})[0]
     const globalName = this.parseGlobalName(outputId)
     if (globalName) {
-      const remap = ownKey(state.writeSurfaces, globalName)
+      const remap = ownKey(state?.writeSurfaces, globalName)
       if (remap) outputId = remap
     }
     return this.textures.get(outputId)?.target ?? null
@@ -754,6 +765,9 @@ export class ThreeBackend extends Backend {
 
   // Pack `merged` into std140 slots (or byte offsets) and upload + bind each block (every draw).
   packUniformsWithLayout(uniforms, layout, minSize = 0) {
+    // A pass with no uniforms (an empty/generated pass) must still produce a
+    // zero-filled block of the declared size instead of throwing on lookup.
+    uniforms = uniforms ?? EMPTY_UNIFORMS
     if (layout && !Array.isArray(layout) && layout.type === 'byte' && Array.isArray(layout.layout)) {
       return this.packUniformsWithByteLayout(uniforms, layout.layout, minSize, layout.structSize || 0)
     }
@@ -797,6 +811,7 @@ export class ThreeBackend extends Backend {
 
   // Byte-offset std140 UBO packing — mirrors reference WebGL2Backend.packUniformsWithByteLayout.
   packUniformsWithByteLayout(uniforms, layout, minSize = 0, structSize = 0) {
+    uniforms = uniforms ?? EMPTY_UNIFORMS
     if (!Array.isArray(layout)) {
       const bufferSize = Math.max(minSize, 16)
       if (bufferSize > this._packedUniformBuffer.byteLength) {
@@ -1124,7 +1139,7 @@ export class ThreeBackend extends Backend {
   resolveOutputInfo(outputId, state) {
     const globalName = this.parseGlobalName(outputId)
     if (globalName) {
-      const remap = ownKey(state.writeSurfaces, globalName)
+      const remap = ownKey(state?.writeSurfaces, globalName)
       if (remap) outputId = remap
     }
     return this.textures.get(outputId)
@@ -1211,7 +1226,7 @@ export class ThreeBackend extends Backend {
         const stateInputId = pass.inputs.xyzTex || pass.inputs.inputTex
         if (stateInputId) {
           const g = this.parseGlobalName(stateInputId)
-          refTex = g ? (ownSurface(state.surfaces, g) || this.textures.get(stateInputId)) : this.textures.get(stateInputId)
+          refTex = g ? (ownSurface(state?.surfaces, g) || this.textures.get(stateInputId)) : this.textures.get(stateInputId)
         }
       } else {
         const outId = pass.outputs?.color ?? Object.values(pass.outputs || {})[0]
@@ -1514,13 +1529,16 @@ export class ThreeBackend extends Backend {
 
   // Look up a (possibly chain- or element-id-scoped / externally-uploaded) texture's info for sizing.
   resolveMeshTexInfo(texId, state) {
+    // Texture ids are strings; a null/numeric id from a malformed pass would
+    // otherwise throw in `texId.replace` instead of resolving to "no surface".
+    if (typeof texId !== 'string') return null
     let info = this.textures.get(texId)
     if (info) return info
     const unscoped = texId.replace(UNSCOPED_STATE_SUFFIX, '')
     if (unscoped !== texId && (info = this.textures.get(unscoped))) return info
     const g = this.parseGlobalName(texId)
     if (g) {
-      const surf = ownSurface(state.surfaces, g)
+      const surf = ownSurface(state?.surfaces, g)
       if (surf) return surf
     }
     return null
