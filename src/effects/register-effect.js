@@ -19,6 +19,9 @@ const RADIUS_COMBINE_KEYS = new Set(['max', 'sum', 'prod'])
 
 // Object.prototype member names that cannot be safely used as keys of an ordinary object.
 const PROTO_KEY_NAMES = new Set(['__proto__', 'constructor', 'prototype', 'toString', 'valueOf', 'hasOwnProperty'])
+// Same set, taken from the live prototype: these names may not be effect names, namespaces, or
+// metadata keys anywhere a registry object tree is written.
+const RESERVED_KEY_NAMES = new Set([...Object.getOwnPropertyNames(Object.prototype), 'prototype'])
 
 const PIPELINE_INPUTS = [
   'inputTex', 'inputTex3d', 'inputGeo',
@@ -136,12 +139,33 @@ function validateFallbackTilingAndLoop (definition, fail) {
   }
 }
 
+/** Normalize the three lookup keys of one catalog effect, or report why the definition cannot be
+ * registered. `ns`/`func` index object trees inside the engine (enum sinks, starter and alias
+ * maps), so a prototype-key name or a bare name the DSL cannot spell would write through the
+ * prototype chain or claim a lookup no `search <ns>` program can call. */
+function effectIdentity (core, ns, eff, func) {
+  const identifier = (value) => typeof value === 'string' && value.length > 0 &&
+    (typeof core?.isValidIdentifier === 'function'
+      ? core.isValidIdentifier(value)
+      : /^[a-zA-Z_][a-zA-Z0-9_]*$/.test(value))
+  if (typeof ns !== 'string' || !identifier(ns)) {
+    return { error: `namespace ${String(ns)} must be a DSL identifier` }
+  }
+  if (RESERVED_KEY_NAMES.has(ns)) return { error: `namespace ${ns} is reserved` }
+  for (const [field, value] of [['name', eff], ['func', func]]) {
+    if (!identifier(value)) return { error: `${field} ${String(value)} must be a DSL identifier` }
+    if (RESERVED_KEY_NAMES.has(value)) return { error: `${field} ${value} is reserved` }
+  }
+  return { ns, eff, func }
+}
+
 function buildOpArgs (core, ns, func, globals, allChoices) {
   // Object.prototype member names must never be stored in the engine's object trees: writing
   // `tree['__proto__'] = {}` reparents instead of adding a key (and then `Object.prototype[nm]`
   // gets the choice), and `tree['constructor']` reads the inherited function instead of an
   // absent entry. A globals entry named after one is therefore dropped rather than leaking as a
   // bindable parameter, and every collected store is null-prototype so nesting cannot escape.
+  // `ns` is checked by effectIdentity, so `allChoices[ns]` can no longer land on the prototype.
   const ownStore = (obj, key) => {
     if (!Object.hasOwn(obj, key) || !isRecordValue(obj[key])) obj[key] = Object.create(null)
     return obj[key]
@@ -149,11 +173,15 @@ function buildOpArgs (core, ns, func, globals, allChoices) {
   return Object.entries(globals || {}).flatMap(([key, spec]) => {
     if (PROTO_KEY_NAMES.has(key)) return []
     let enumPath = spec.enum || spec.enumPath
-    if (spec.choices && !enumPath) {
+    // `choices` must be a name->value record. A string/array/primitive here is truthy, so the
+    // loop below used to enumerate its indices ("0","1",...) into the enum tree as if they were
+    // choice names, publishing a malformed enum instead of failing closed (or ignoring it).
+    const choices = isRecordValue(spec.choices) ? spec.choices : undefined
+    if (choices && !enumPath) {
       enumPath = `${ns}.${func}.${key}`
       allChoices[ns] = isRecordValue(allChoices[ns]) ? allChoices[ns] : Object.create(null)
       const keyChoices = ownStore(ownStore(allChoices[ns], func), key)
-      for (const [nm, val] of Object.entries(spec.choices)) {
+      for (const [nm, val] of Object.entries(choices)) {
         if (PROTO_KEY_NAMES.has(nm)) continue
         if (typeof nm === 'string' && nm.endsWith(':')) continue
         keyChoices[nm] = { type: 'Number', value: val }
@@ -221,57 +249,119 @@ export async function registerEffectInstance (core, ns, eff, instance, allChoice
     instance = new Cls()
     if (!instance.shaders && Cls.shaders) instance.shaders = Cls.shaders
   }
-  if (!instance.namespace) instance.namespace = ns
-  const func = instance.func || eff
-
-  core.registerEffect(func, instance)
-  core.registerEffect(`${ns}.${func}`, instance)
-  core.registerEffect(`${ns}/${eff}`, instance)
-  core.registerEffect(`${ns}.${eff}`, instance)
-
-  const args = buildOpArgs(core, ns, func, instance.globals, allChoices)
-  // NOTE: the served engine bundle enforces the parameter-alias retirement (upstream a1a3fa2):
-  // its CanvasRenderer.registerPortableEffect fails any definition carrying paramAliases with
-  // "paramAliases is no longer supported", so this adapter accepts CANONICAL param names only
-  // (the names the noisedeck UI emits). Hand-authored alias names fail the same way they do in
-  // the bundle. (Bundle generations roll at the pinned VERSION=1 URL: 0cb2c16 mirrored a
-  // generation whose probe still showed the alias registry; the currently served bundle —
-  // sha256 3619b0ab4e5fe69b23f20dd6825a7cc19fedb1fbc6b3475f265f46a25d2dc57f, 929281 bytes —
-  // fails paramAliases outright, and that contract is the one mirrored here.)
-  if (core.registerOp) core.registerOp(`${ns}.${func}`, { name: func, args })
-
-  // Built-in effects may carry paramAliases (upstream 27a2b58..d0ed94ae restores
-  // `fieldTex -> heightTex` on points/flow, points/physarum and points/dla, with an S007
-  // deprecation warning until 2027-06-01) and hidden/deprecatedBy aliases. The bundle's
-  // bare registerEffect does NOT register those — only CanvasRenderer.registerEffectWithRuntime
-  // does (registerParamAliases / registerEffectAlias are unexported). So when the instance
-  // carries alias metadata, run it through the bundle's own runtime registrar too. The
-  // lookups and op it re-registers are plain map sets (idempotent), and its returned
-  // choices are ignored here — this function collects choices into allChoices itself.
-  // Portable definitions keep the opposite contract (registerPortableEffect rejects
-  // paramAliases with the bundle's message); that path is untouched.
-  const runtimeRegistrar = core.CanvasRenderer?.prototype?.registerEffectWithRuntime
-  if (runtimeRegistrar && instance.func &&
-      (instance.paramAliases || (instance.hidden && instance.deprecatedBy))) {
-    runtimeRegistrar.call(null, { namespace: ns, name: eff, instance })
+  // A module that exports a primitive or an array has no .globals/.passes; registering it used to
+  // reach the lookups under a bare "n"/"s/n" key and only fail later, inside the compiler.
+  if (!isRecordValue(instance)) {
+    throw new Error(`Effect ${ns}.${eff}: expected an object or Effect class export`)
   }
+  const identity = effectIdentity(core, ns, eff, instance.func || eff)
+  if (identity.error) throw new Error(`Effect ${ns}.${eff}: ${identity.error}`)
+  const func = identity.func
+  if (!instance.namespace) instance.namespace = ns
 
-  const passList = normalizePassList(instance.passes)
-  // Upstream CanvasRenderer registers a catalog effect as a starter from its manifest
-  // flag or by pass inference (registerStarterOpForEffect, isStarterEffect), so a
-  // declared starter: false does not stop inference. Only a Portable definition
-  // (registerPortableEffect below) may opt out.
-  const isStarter = instance.starter === true ||
-    !(passList.some((p) =>
-      p?.inputs && Object.values(p.inputs).some((v) => PIPELINE_INPUTS.includes(v))))
-  if (isStarter && core.registerStarterOps) core.registerStarterOps([`${ns}.${func}`])
+  // Validate every global spec and the choice sink BEFORE any registry mutation. buildOpArgs
+  // reads spec.enum, so a non-object spec used to crash it with a bare TypeError after the four
+  // lookups had already been installed — leaving a half-registered effect that the duplicate-name
+  // guard then blocks from ever being retried. The same is true of a non-record `globals` (an
+  // array enumerates as args "0","1",…). Failing closed up front keeps the registry
+  // all-or-nothing.
+  if (instance.globals !== undefined && !isRecordValue(instance.globals)) {
+    throw new Error(`Effect ${ns}.${func}: globals must be a parameter record`)
+  }
+  for (const [key, spec] of Object.entries(instance.globals || {})) {
+    if (!isRecordValue(spec)) {
+      throw new Error(`Effect ${ns}.${func}: globals.${key} must be a parameter object`)
+    }
+  }
+  // An omitted/!record choice sink also crashes buildOpArgs; default it instead of trusting
+  // the caller.
+  if (!isRecordValue(allChoices)) allChoices = Object.create(null)
 
-  if (instance.enums && core.mergeIntoEnums) await core.mergeIntoEnums(instance.enums)
+  // Everything that can reject a definition runs before the first registry mutation, so a
+  // rejected effect leaves no aliases behind for the duplicate-name guard to trip over.
+  const args = buildOpArgs(core, ns, func, instance.globals, allChoices)
+
+  // Registration is all-or-nothing: a throw from the runtime registrar, the starter registry, or
+  // the enum merge used to leave the four lookups behind, and the duplicate-name guard then
+  // blocked every retry with a half-registered effect. Roll them back on failure, as
+  // registerPortableEffect does for user.*.
+  // Snapshot the current holders first: a bare name (or a `${ns}/${eff}` alias) may already
+  // belong to another effect, and the rollback below must put that one back rather than delete
+  // the lookup — a failed registration used to silently unbind a live built-in's bare name.
+  const lookupKeys = [func, `${ns}.${func}`, `${ns}/${eff}`, `${ns}.${eff}`]
+  const previous = new Map()
+  if (typeof core.getEffect === 'function') {
+    for (const key of lookupKeys) {
+      const holder = core.getEffect(key)
+      if (holder !== undefined) previous.set(key, holder)
+    }
+  }
+  try {
+    core.registerEffect(func, instance)
+    core.registerEffect(`${ns}.${func}`, instance)
+    core.registerEffect(`${ns}/${eff}`, instance)
+    core.registerEffect(`${ns}.${eff}`, instance)
+
+    // NOTE: the served engine bundle enforces the parameter-alias retirement (upstream a1a3fa2):
+    // its CanvasRenderer.registerPortableEffect fails any definition carrying paramAliases with
+    // "paramAliases is no longer supported", so this adapter accepts CANONICAL param names only
+    // (the names the noisedeck UI emits). Hand-authored alias names fail the same way they do in
+    // the bundle. (Bundle generations roll at the pinned VERSION=1 URL: 0cb2c16 mirrored a
+    // generation whose probe still showed the alias registry; the currently served bundle —
+    // sha256 3619b0ab4e5fe69b23f20dd6825a7cc19fedb1fbc6b3475f265f46a25d2dc57f, 929281 bytes —
+    // fails paramAliases outright, and that contract is the one mirrored here.)
+    if (core.registerOp) core.registerOp(`${ns}.${func}`, { name: func, args })
+
+    // Built-in effects may carry paramAliases (upstream 27a2b58..d0ed94ae restores
+    // `fieldTex -> heightTex` on points/flow, points/physarum and points/dla, with an S007
+    // deprecation warning until 2027-06-01) and hidden/deprecatedBy aliases. The bundle's
+    // bare registerEffect does NOT register those — only CanvasRenderer.registerEffectWithRuntime
+    // does (registerParamAliases / registerEffectAlias are unexported). So when the instance
+    // carries alias metadata, run it through the bundle's own runtime registrar too. The
+    // lookups and op it re-registers are plain map sets (idempotent), and its returned
+    // choices are ignored here — this function collects choices into allChoices itself.
+    // Portable definitions keep the opposite contract (registerPortableEffect rejects
+    // paramAliases with the bundle's message); that path is untouched.
+    const runtimeRegistrar = core.CanvasRenderer?.prototype?.registerEffectWithRuntime
+    if (runtimeRegistrar && instance.func &&
+        (instance.paramAliases || (instance.hidden && instance.deprecatedBy))) {
+      runtimeRegistrar.call(null, { namespace: ns, name: eff, instance })
+    }
+
+    const passList = normalizePassList(instance.passes)
+    // Upstream CanvasRenderer registers a catalog effect as a starter from its manifest
+    // flag or by pass inference (registerStarterOpForEffect, isStarterEffect), so a
+    // declared starter: false does not stop inference. Only a Portable definition
+    // (registerPortableEffect below) may opt out.
+    const isStarter = instance.starter === true ||
+      !(passList.some((p) =>
+        p?.inputs && Object.values(p.inputs).some((v) => PIPELINE_INPUTS.includes(v))))
+    if (isStarter && core.registerStarterOps) core.registerStarterOps([`${ns}.${func}`])
+
+    if (instance.enums && core.mergeIntoEnums) await core.mergeIntoEnums(instance.enums)
+  } catch (error) {
+    // Only touch lookups this registration put there: a bare name may belong to an existing
+    // built-in, and the duplicate-name guard may have rejected the first alias outright. Restore
+    // whatever the key held before the attempt instead of blanking it.
+    try {
+      if (core.unregisterEffect && core.getEffect) {
+        for (const key of lookupKeys) {
+          if (core.getEffect(key) !== instance) continue
+          const prior = previous.get(key)
+          if (prior === undefined) core.unregisterEffect(key)
+          else core.registerEffect(key, prior)
+        }
+      }
+    } catch { /* the original failure is the one worth reporting */ }
+    throw error
+  }
 }
 
 // Merge accumulated choice-enums once, after all effects are registered.
 export async function finalizeEnums (core, allChoices) {
-  if (core.mergeIntoEnums && Object.keys(allChoices).length) await core.mergeIntoEnums(allChoices)
+  if (core.mergeIntoEnums && isRecordValue(allChoices) && Object.keys(allChoices).length) {
+    await core.mergeIntoEnums(allChoices)
+  }
 }
 
 // registerPortableEffect — port of upstream CanvasRenderer.registerPortableEffect
