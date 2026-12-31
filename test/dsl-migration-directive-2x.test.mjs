@@ -214,3 +214,120 @@ test('CRLF sources report the same migration line and column as LF sources', asy
   assert.deepEqual(ast.migration, { value: 4, loc: { line: 2, col: 1 } })
   await assertP013('search synth\r\nmigration 0\r\nrender(o0)', BAD_REVISION, 2, 11)
 })
+
+test('the revision may sit on a later physical line; loc stays on the keyword', async () => {
+  // Whitespace (including newlines, blank lines and tabs) is trivia between the tokens, so the
+  // revision token is whatever NUMBER follows the keyword regardless of its line.
+  for (const gap of ['\n', '\n\n\t', '\t']) {
+    const ast = await parse(`${HEAD}migration${gap}4\nrender(o0)`)
+    assert.deepEqual(ast.migration, { value: 4, loc: { line: 2, col: 1 } }, JSON.stringify(gap))
+  }
+  // The same gap still fails with the revision check, located on the revision token.
+  await assertP013(`${HEAD}migration\n0\nrender(o0)`, BAD_REVISION, 3, 1)
+  await assertP013(`${HEAD}migration\n4294967296\nrender(o0)`, BAD_REVISION, 3, 1)
+})
+
+test('an empty revision reports the token after the keyword, whose column tracks that token', async () => {
+  // EOF columns: the keyword is 9 characters long, so the EOF token sits at col 10 when the
+  // keyword is last, col 11 after one space or one tab, col 13 after three spaces, and at
+  // line 3 col 1 after a newline. Trivia before EOF is skipped, so the column is the end of
+  // the trivia, not the end of the keyword.
+  await assertP013(`${HEAD}migration`, BAD_REVISION, 2, 10)
+  await assertP013(`${HEAD}migration `, BAD_REVISION, 2, 11)
+  await assertP013(`${HEAD}migration\t`, BAD_REVISION, 2, 11)
+  await assertP013(`${HEAD}migration   `, BAD_REVISION, 2, 13)
+  await assertP013(`${HEAD}migration\n`, BAD_REVISION, 3, 1)
+})
+
+test('a semicolon run before the revision always points at the first semicolon', async () => {
+  for (const revision of [';', ';;;', ';;4', ';4']) {
+    await assertP013(`${HEAD}migration ${revision}\nrender(o0)`, BAD_REVISION, 2, 11)
+  }
+})
+
+test('leading zeros are permitted at both ends of the accepted range', async () => {
+  const cases = [
+    ['01', 1],
+    ['001', 1],
+    ['010', 10],
+    ['0004294967295', 4294967295],
+    [`${'0'.repeat(40)}4294967295`, 4294967295],
+  ]
+  for (const [revision, value] of cases) {
+    const ast = await parse(`${HEAD}migration ${revision}\nrender(o0)`)
+    assert.deepEqual(ast.migration, { value, loc: { line: 2, col: 1 } }, revision)
+  }
+  // Padding does not push a value over the ceiling.
+  await assertP013(`${HEAD}migration 00004294967296\nrender(o0)`, BAD_REVISION, 2, 11)
+  await assertP013(`${HEAD}migration ${'0'.repeat(40)}4294967296\nrender(o0)`, BAD_REVISION, 2, 11)
+})
+
+test('a trailing fractional or exponent tail is not a revision', async () => {
+  // `4.` lexes as NUMBER 4 plus DOT, so the header check passes on 4 and the leftover DOT
+  // fails later as a parse error, not as P013. `4e3` lexes as NUMBER 4 plus IDENT e3 for the
+  // same reason. Accepting 4 there is the documented consequence: the directive is satisfied
+  // and the residue is judged by the ordinary statement grammar.
+  const dot = await failure(`${HEAD}migration 4.\nrender(o0)`)
+  assert.equal(dot.code, 'P001')
+  assert.equal(dot.message, 'Expected identifier at line 2 col 12')
+  const exponent = await failure(`${HEAD}migration 4e3\nrender(o0)`)
+  assert.equal(exponent.code, 'P001')
+  assert.equal(exponent.message, "Expect '(' at line 3 col 1")
+  // With the tail shaped as a call, the residual statement parses and the revision stands.
+  const ast = await parse(`${HEAD}migration 4 e3()\nrender(o0)`)
+  assert.deepEqual(ast.migration, { value: 4, loc: { line: 2, col: 1 } })
+})
+
+test('a migration chain is a body statement, so it both precedes and follows the directive', async () => {
+  // After the directive: a call with the same name is an ordinary chain, not a duplicate.
+  const after = await parse(`${HEAD}migration 4\nmigration(4)\nrender(o0)`)
+  assert.deepEqual(after.migration, { value: 4, loc: { line: 2, col: 1 } })
+  assert.equal(after.plans.length, 1)
+  // Before it, the chain counts as a statement, so the directive trips the ordering guard.
+  await assertP013(`${HEAD}migration(4)\nmigration 4\nrender(o0)`, AFTER_BODY, 3, 1)
+})
+
+test('the duplicate guard reports the second keyword wherever trivia places it', async () => {
+  const cases = [
+    [`${HEAD}migration 4\n\n\n\nmigration 5\nrender(o0)`, 6, 1],
+    [`${HEAD}migration 4\n;;; migration 5\nrender(o0)`, 3, 5],
+    [`${HEAD}migration 4\n/* c */ migration 5\nrender(o0)`, 3, 9],
+    ['search synth\n  migration 4\n\tmigration 5\nrender(o0)', 3, 2],
+    ['search synth\r\nmigration 4\r\nmigration 5\r\nrender(o0)', 3, 1],
+  ]
+  for (const [source, line, column] of cases) {
+    await assertP013(source, DUPLICATE, line, column)
+  }
+})
+
+test('header directives are accepted in any order relative to each other', async () => {
+  // seed and gamut are header directives too; only their order among themselves is free.
+  const seedFirst = await parse(`${HEAD}seed 7\nmigration 4\nrender(o0)`)
+  assert.deepEqual(seedFirst.migration, { value: 4, loc: { line: 3, col: 1 } })
+  assert.deepEqual(seedFirst.seed, { value: 7, loc: { line: 2, col: 1 } })
+  const migrationFirst = await parse(`${HEAD}migration 4\nseed 7\nrender(o0)`)
+  assert.deepEqual(migrationFirst.migration, { value: 4, loc: { line: 2, col: 1 } })
+  assert.deepEqual(migrationFirst.seed, { value: 7, loc: { line: 3, col: 1 } })
+  // A second directive is still a duplicate even with another header between them.
+  await assertP013(`${HEAD}migration 4\nseed 7\nmigration 5\nrender(o0)`, DUPLICATE, 4, 1)
+})
+
+test('parsing the same token array twice yields an isolated migration object', async () => {
+  const core = await boot()
+  const tokens = core.lex(`${HEAD}migration 4\nrender(o0)`)
+  const snapshot = JSON.stringify(tokens)
+  const first = core.parse(tokens)
+  const second = core.parse(tokens)
+  assert.notEqual(first.migration, second.migration)
+  assert.notEqual(first.migration.loc, second.migration.loc)
+  first.migration.value = 99
+  assert.equal(second.migration.value, 4)
+  assert.equal(core.parse(tokens).migration.value, 4)
+  // A failing parse must not damage the token array either.
+  const badTokens = core.lex(`${HEAD}migration 0\nrender(o0)`)
+  const badSnapshot = JSON.stringify(badTokens)
+  assert.throws(() => core.parse(badTokens))
+  assert.throws(() => core.parse(badTokens))
+  assert.equal(JSON.stringify(badTokens), badSnapshot)
+  assert.equal(JSON.stringify(tokens), snapshot)
+})
