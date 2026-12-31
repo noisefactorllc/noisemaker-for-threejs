@@ -15,6 +15,104 @@ globalThis.document = globalThis.document || {
   body: { appendChild() {} },
 }
 
+// src/backend/three-backend.js has two module-scope dependencies absent in a plain offline
+// checkout: the `three` peer/dev package, and the git-ignored vendored engine bundle that
+// src/engine-browser.js imports statically (`vendor/noisemaker/` is fetched by vendor/fetch.sh).
+// Either one fails the file with ERR_MODULE_NOT_FOUND before a single test runs, even though every
+// test here only drives ThreeBackend.init() / probeColorBytesPerSample against a fake GL context.
+// Resolve the real modules when installed; otherwise map each to an inert stub. Register the hooks
+// before the dynamic import below, since static imports are hoisted above hook installation.
+const THREE_STUB = `
+export const ColorManagement = { enabled: true }
+export const GLSL3 = '300 es'
+export const HalfFloatType = 1016
+export const FloatType = 1015
+export const UnsignedByteType = 1009
+export const RGBAFormat = 1023
+export const NearestFilter = 1003
+export const LinearFilter = 1006
+export const LinearMipmapLinearFilter = 1008
+export const ClampToEdgeWrapping = 1001
+export const NoColorSpace = ''
+export const AddEquation = 100
+export const CustomBlending = 101
+export const NoBlending = 102
+export const LessDepth = 103
+export const BackSide = 104
+export const DoubleSide = 105
+export const FrontSide = 106
+export const ZeroFactor = 200
+export const OneFactor = 201
+export const SrcColorFactor = 202
+export const OneMinusSrcColorFactor = 203
+export const SrcAlphaFactor = 204
+export const OneMinusSrcAlphaFactor = 205
+export const DstAlphaFactor = 206
+export const OneMinusDstAlphaFactor = 207
+export const DstColorFactor = 208
+export const OneMinusDstColorFactor = 209
+export class Vector3 { constructor (x = 0, y = 0, z = 0) { this.x = x; this.y = y; this.z = z } }
+export class Vector4 { constructor (x = 0, y = 0, z = 0, w = 1) { this.x = x; this.y = y; this.z = z; this.w = w } }
+export class Color { constructor (r = 1, g = 1, b = 1) { this.r = r; this.g = g; this.b = b } }
+export class Sphere { constructor (center, radius) { this.center = center; this.radius = radius } }
+export class BufferAttribute { constructor (array, itemSize = 1) { this.array = array; this.itemSize = itemSize } }
+export class BufferGeometry { setAttribute () { return this } }
+export class Scene { constructor () { this.children = [] } add (o) { this.children.push(o) } }
+export class Camera { constructor () {} }
+export class Points { constructor (geometry, material) { this.geometry = geometry; this.material = material } }
+export class Mesh { constructor (geometry, material) { this.geometry = geometry; this.material = material } }
+export class Texture { constructor (o) { Object.assign(this, o || {}); this.needsUpdate = false } dispose () {} }
+export class RawShaderMaterial { constructor (o) { Object.assign(this, o || {}); this.uniforms = this.uniforms || {} } dispose () {} }
+export class DataTexture { constructor (data, w, h) { this.image = { data, width: w, height: h }; this.needsUpdate = false } dispose () {} }
+export class WebGLRenderTarget {
+  constructor (width, height, options = {}) {
+    this.width = width; this.height = height
+    this.textures = Array.from({ length: options.count || 1 }, () => ({}))
+    this.texture = this.textures[0]
+  }
+  setSize () {} dispose () {}
+}
+`
+
+const ENGINE_STUB = `
+export class Backend {
+  constructor () { this.capabilities = {}; this.programs = new Map(); this.textures = new Map() }
+  async init () {}
+}
+export class FrameExportQueue { constructor () {} }
+export class WebGL2Backend extends Backend {}
+export class Pipeline { constructor () {} }
+export const createPipeline = () => null
+export const compileGraph = () => ({})
+export const extractEffectNamesFromDsl = () => []
+export const core = {}
+`
+
+await (async () => {
+  const { createRequire, registerHooks } = await import('node:module')
+  const { existsSync } = await import('node:fs')
+  const { fileURLToPath } = await import('node:url')
+  const require = createRequire(import.meta.url)
+  const installed = (specifier) => {
+    try { require.resolve(specifier); return true } catch { return false }
+  }
+  const dataUrl = (source) => `data:text/javascript,${encodeURIComponent(source)}`
+  const threeUrl = installed('three') ? null : dataUrl(THREE_STUB)
+  // The vendored engine is git-ignored; src/engine-browser.js imports it by relative path from
+  // src/, so the hook matches that specifier wherever it is resolved from.
+  const vendorCore = fileURLToPath(new URL('../vendor/noisemaker/noisemaker-shaders-core.esm.js', import.meta.url))
+  const engineUrl = existsSync(vendorCore) ? null : dataUrl(ENGINE_STUB)
+  registerHooks({
+    resolve (specifier, context, nextResolve) {
+      if (threeUrl && specifier === 'three') return { url: threeUrl, shortCircuit: true }
+      if (engineUrl && specifier.endsWith('noisemaker-shaders-core.esm.js')) {
+        return { url: engineUrl, shortCircuit: true }
+      }
+      return nextResolve(specifier, context)
+    },
+  })
+})()
+
 const { ThreeBackend } = await import('../src/backend/three-backend.js')
 
 function makeGl({
@@ -23,6 +121,7 @@ function makeGl({
   framebufferAvailable = true,
   textureFailureAt = -1,
   probeError = false,
+  maxDrawBuffers = 8,
 } = {}) {
   const readFramebuffer = { name: 'caller-read' }
   const drawFramebuffer = { name: 'caller-draw' }
@@ -62,7 +161,7 @@ function makeGl({
     NO_ERROR: 0,
 
     getParameter(parameter) {
-      if (parameter === this.MAX_DRAW_BUFFERS) return 8
+      if (parameter === this.MAX_DRAW_BUFFERS) return maxDrawBuffers
       if (parameter === this.MAX_TEXTURE_SIZE) return maxTextureSize
       if (parameter === this.READ_FRAMEBUFFER_BINDING) return readBinding
       if (parameter === this.DRAW_FRAMEBUFFER_BINDING) return drawBinding
@@ -178,5 +277,142 @@ test('ThreeBackend cleans a partial MRT combination after a texture allocation f
     drawBinding: harness.drawFramebuffer,
     textureBinding: harness.boundTexture,
   })
+  assert.deepEqual(harness.errors, [])
+})
+
+test('probeColorBytesPerSample falls back to 16 when no combo fits the device draw-buffer count', async () => {
+  // Every probe combo needs 3 or 4 color attachments, so MAX_DRAW_BUFFERS < 3
+  // can complete none of them: the budget must stay at the conservative 16
+  // instead of reporting a combination the device could never render. No
+  // texture may be allocated for a skipped combo, and each call must still
+  // return every binding it borrowed.
+  const harness = makeGl({ maxColorBytes: 64, probeError: true })
+  const backend = new ThreeBackend({ getContext: () => harness.gl })
+
+  for (const maxDrawBuffers of [0, 1, 2]) {
+    assert.equal(backend.probeColorBytesPerSample(maxDrawBuffers), 16, `budget at ${maxDrawBuffers}`)
+    assert.deepEqual(harness.bindings(), {
+      readBinding: harness.readFramebuffer,
+      drawBinding: harness.drawFramebuffer,
+      textureBinding: harness.boundTexture,
+    }, `bindings restored at ${maxDrawBuffers}`)
+  }
+  // A skipped combo allocates nothing: three probes that skip all four combos
+  // still leave the texture list empty.
+  assert.deepEqual(harness.deletedTextures, [])
+  // ...but each probe still creates and deletes exactly one framebuffer.
+  assert.equal(harness.deletedFramebuffers.length, 3)
+  assert.deepEqual(harness.errors, [])
+
+  // At 3 draw buffers only the 3-attachment combos are reachable; the
+  // 4-attachment (64-byte) one is unreachable even though the device supports
+  // it, so the reported budget is 48.
+  assert.equal(backend.probeColorBytesPerSample(3), 48)
+  assert.equal(harness.deletedTextures.length, 3)
+  // At 4 the full 64-byte combination completes.
+  assert.equal(backend.probeColorBytesPerSample(4), 64)
+  assert.equal(harness.deletedTextures.length, 7)
+  assert.equal(harness.deletedFramebuffers.length, 5)
+  assert.deepEqual(harness.errors, [])
+})
+
+test('probeColorBytesPerSample treats the aggregate byte cap as inclusive at each combo', async () => {
+  // checkFramebufferStatus is modelled as `bytes <= maxColorBytes`, so a device
+  // whose cap lands exactly on a combo must be reported at that combo, while one
+  // byte less must step down to the next combination rather than keep it.
+  const exact = makeGl({ maxColorBytes: 48 })
+  const exactBackend = new ThreeBackend({ getContext: () => exact.gl })
+  assert.equal(exactBackend.probeColorBytesPerSample(4), 48)
+
+  const short = makeGl({ maxColorBytes: 47 })
+  const shortBackend = new ThreeBackend({ getContext: () => short.gl })
+  assert.equal(shortBackend.probeColorBytesPerSample(4), 40)
+
+  // Just under the smallest 3-attachment combo (32 bytes): nothing completes,
+  // so the 16 floor holds rather than reporting an unreachable 32.
+  const tiny = makeGl({ maxColorBytes: 31 })
+  const tinyBackend = new ThreeBackend({ getContext: () => tiny.gl })
+  assert.equal(tinyBackend.probeColorBytesPerSample(4), 16)
+
+  for (const harness of [exact, short, tiny]) {
+    assert.deepEqual(harness.bindings(), {
+      readBinding: harness.readFramebuffer,
+      drawBinding: harness.drawFramebuffer,
+      textureBinding: harness.boundTexture,
+    })
+    assert.deepEqual(harness.errors, [])
+  }
+})
+
+test('probeColorBytesPerSample treats a non-finite draw-buffer count as zero draw buffers', async () => {
+  // A lost or stubbed context can hand back NaN/null/'8' from MAX_DRAW_BUFFERS.
+  // `formats.length > NaN` is false for every combo, so a naive comparison would
+  // probe and report all 64 bytes on a device that may expose only one draw
+  // buffer. Each rejected input must stay at the conservative 16 floor and must
+  // not allocate a single probe texture.
+  const harness = makeGl({ maxColorBytes: 64 })
+  const backend = new ThreeBackend({ getContext: () => harness.gl })
+
+  for (const reported of [NaN, null, '8', Infinity, -Infinity, -1, 2.5]) {
+    assert.equal(backend.probeColorBytesPerSample(reported), 16, `budget for ${String(reported)}`)
+    assert.deepEqual(harness.bindings(), {
+      readBinding: harness.readFramebuffer,
+      drawBinding: harness.drawFramebuffer,
+      textureBinding: harness.boundTexture,
+    }, `bindings restored for ${String(reported)}`)
+  }
+  // Nothing was probed: no combo ran, so no texture or attachment was created.
+  assert.deepEqual(harness.deletedTextures, [])
+  // Every call still creates and deletes its own probe framebuffer.
+  assert.equal(harness.deletedFramebuffers.length, 7)
+  assert.deepEqual(harness.errors, [])
+
+  // The same guard must apply on the init() path, where the value is read from GL.
+  const nanGl = makeGl({ maxColorBytes: 64, maxDrawBuffers: NaN })
+  const nanBackend = new ThreeBackend({ getContext: () => nanGl.gl })
+  await nanBackend.init()
+  assert.equal(nanBackend.capabilities.maxColorBytesPerSample, 16)
+  assert.deepEqual(nanGl.errors, [])
+})
+
+test('probeColorBytesPerSample treats a whole draw-buffer count as an inclusive attachment bound', async () => {
+  // The combos are 4, 3, 3 and 3 attachments wide, so a count in [3, 4) reaches
+  // only the 3-attachment combos (48) and 4 or more reaches the 64-byte one:
+  // the bound is inclusive at 3 and at 4, and exclusive just below 4. A
+  // fractional count must therefore never resolve to the wider combination.
+  const fractional = makeGl({ maxColorBytes: 64 })
+  const fractionalBackend = new ThreeBackend({ getContext: () => fractional.gl })
+  for (const count of [3, 3.5, 3.999]) {
+    assert.equal(fractionalBackend.probeColorBytesPerSample(count), 48, `budget at ${count}`)
+  }
+  assert.equal(fractionalBackend.probeColorBytesPerSample(4), 64)
+
+  // A zero/negative count is real (software rasterizers): no combo may be probed.
+  const none = makeGl({ maxColorBytes: 64 })
+  const noneBackend = new ThreeBackend({ getContext: () => none.gl })
+  assert.equal(noneBackend.probeColorBytesPerSample(0), 16)
+  assert.equal(noneBackend.probeColorBytesPerSample(-3), 16)
+  assert.deepEqual(none.deletedTextures, [])
+  assert.deepEqual(none.errors, [])
+})
+
+test('probeColorBytesPerSample stops at the first complete combo on a generous device', async () => {
+  // A device with room for every combination must report the widest one and
+  // stop: probing on past a complete combo would allocate and free textures it
+  // already knows it does not need. The counter is the observation — 4 probe
+  // textures means exactly one (the 4-attachment) combo ran, out of four.
+  const harness = makeGl({ maxColorBytes: 64 })
+  const backend = new ThreeBackend({ getContext: () => harness.gl })
+
+  for (const count of [4, 8, 1e9]) {
+    assert.equal(backend.probeColorBytesPerSample(count), 64, `budget at ${count}`)
+    assert.deepEqual(harness.bindings(), {
+      readBinding: harness.readFramebuffer,
+      drawBinding: harness.drawFramebuffer,
+      textureBinding: harness.boundTexture,
+    }, `bindings restored at ${count}`)
+  }
+  assert.equal(harness.deletedTextures.length, 12)
+  assert.equal(harness.deletedFramebuffers.length, 3)
   assert.deepEqual(harness.errors, [])
 })

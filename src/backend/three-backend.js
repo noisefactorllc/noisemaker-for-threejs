@@ -356,6 +356,12 @@ export class ThreeBackend extends Backend {
    */
   probeColorBytesPerSample(maxDrawBuffers = this.gl.getParameter(this.gl.MAX_DRAW_BUFFERS)) {
     const gl = this.gl
+    // A lost/mocked context can report null, NaN, or a non-number here. Comparing
+    // `formats.length > maxDrawBuffers` against NaN is false for every combo, which
+    // would attempt all of them and report 64 on a device that may only support 1
+    // draw buffer. Treat anything not a finite count as zero so only the
+    // verified floor survives.
+    const drawBufferLimit = Number.isFinite(maxDrawBuffers) ? Math.max(0, Math.floor(maxDrawBuffers)) : 0
     const combos = [
       [64, [gl.RGBA32F, gl.RGBA32F, gl.RGBA32F, gl.RGBA32F]],
       [48, [gl.RGBA32F, gl.RGBA32F, gl.RGBA32F]],
@@ -380,7 +386,7 @@ export class ThreeBackend extends Backend {
     try {
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, framebuffer)
       for (const [bytes, formats] of combos) {
-        if (formats.length > maxDrawBuffers) continue
+        if (formats.length > drawBufferLimit) continue
 
         const textures = []
         const buffers = []
