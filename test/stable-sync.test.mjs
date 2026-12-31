@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { OneFactor, ZeroFactor } from 'three'
-import { bootEngine } from '../vendor/engine.mjs'
+// A plain checkout has neither `three` (an npm peer dependency) nor the git-ignored
+// vendor/ cache; this boots the committed export-kit engine and maps `three` to its
+// inert stub, so both must be registered before the specifiers resolve.
+import { bootEngine } from './support/offline-canvas-engine.mjs'
 
 const { core, compileGraph, Pipeline, Backend } = await bootEngine()
+const { OneFactor, ZeroFactor } = await import('three')
 
 test('element ids round-trip without becoming shader uniforms', () => {
   for (const argumentsText of ['color: #336699, alpha: 1, _id: "color"', '_id: "color", color: #336699, alpha: 1']) {
@@ -105,6 +108,26 @@ test('triangle passes honor positive counts and fall back to mesh capacity', asy
   assert.equal(backend.resolveTriangleCount({ ...pass, count: 12 }, {}), 12)
   assert.equal(backend.resolveTriangleCount({ ...pass, count: 12 }, state), 9)
   assert.equal(backend.resolveTriangleCount(pass, {}), 3)
+})
+
+test('triangle passes never resolve a negative or unparsable count to a negative vertex buffer', async () => {
+  const { ThreeBackend } = await import('../src/backend/three-backend.js')
+  const backend = Object.create(ThreeBackend.prototype)
+  backend.textures = new Map([['mesh', { width: 3, height: 2 }]])
+  const state = { globalUniforms: {} }
+  const pass = { drawMode: 'triangles', countUniform: 'vertices', inputs: { meshPositions: 'mesh' } }
+  for (const count of [-3, '-3', -1, 'abc', -Infinity]) {
+    const resolved = backend.resolveTriangleCount({ ...pass, count }, state)
+    assert.equal(resolved, 6, `count ${String(count)} must fall back to mesh capacity`)
+    // executeTriangles sizes the position attribute from this value (`count * 3` floats).
+    assert.ok(resolved > 0 && Number.isInteger(resolved))
+  }
+  // An explicit 0 is falsy and keeps the 3-vertex fullscreen default, as before this fix.
+  assert.equal(backend.resolveTriangleCount({ ...pass, count: 0 }, state), 3)
+  // A non-numeric non-string (NaN) is falsy too, so it also takes that default.
+  assert.equal(backend.resolveTriangleCount({ ...pass, count: NaN }, state), 3)
+  // Without a mesh input the fallback capacity is the fullscreen-triangle default.
+  assert.equal(backend.resolveTriangleCount({ ...pass, count: 'abc', inputs: {} }, state), 3)
 })
 
 test('the stable WebGL2 backend and ThreeBackend preserve ZERO', async () => {

@@ -1551,10 +1551,21 @@ export class ThreeBackend extends Backend {
       const uniform = local === undefined ? state.globalUniforms?.[pass.countUniform] : local
       if (typeof uniform === 'number' && uniform > 0) count = uniform
     }
-    if (count === 'auto' || count === 'screen' || count === 'input') {
+    const capacity = () => {
       const id = pass.inputs?.meshPositions || pass.inputs?.inputTex
       const tex = id ? this.resolveMeshTexInfo(id, state) : null
-      count = tex?.width && tex?.height ? tex.width * tex.height : 3
+      return tex?.width && tex?.height ? tex.width * tex.height : 3
+    }
+    if (count === 'auto' || count === 'screen' || count === 'input') {
+      count = capacity()
+    } else {
+      // Any count reaching this branch is truthy (0 and NaN take the `|| 3` default above), so
+      // it is only usable when it coerces to a positive finite number: a negative or unparsable
+      // value ('-3', 'abc') would size an invalid position buffer in executeTriangles, so it
+      // falls back to mesh capacity like the dynamic modes. (The reference WebGPU resolver
+      // guards `count <= 0` only and returns unparsable strings unchanged; this is stricter.)
+      const numeric = Number(count)
+      if (!Number.isFinite(numeric) || numeric < 0) count = capacity()
     }
     return count | 0
   }
