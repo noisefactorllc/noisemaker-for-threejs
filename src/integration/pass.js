@@ -223,6 +223,12 @@ export class NoisemakerPass {
     this._lifecycleGeneration++
     const pipeline = this.pipeline
     this.pipeline = null
+    // The compiled graph and its detected inputs belong to the pipeline just
+    // released: leaving them reachable would report a program the pass can no
+    // longer render. sourceIds reverts to the configured default (the explicit
+    // sourceId, else null) exactly as a freshly constructed pass reports it.
+    this.graph = null
+    this.sourceIds = this._explicitSourceIds ? [...this._explicitSourceIds] : null
     pipeline?.dispose?.()
   }
 }

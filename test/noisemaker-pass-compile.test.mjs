@@ -468,3 +468,104 @@ test('NoisemakerPass.compile refreshes auto-detected sourceIds across generative
     pass.dispose()
   }
 })
+
+test('NoisemakerPass.compile rebuilds unconditionally and dispose clears the stale graph', async () => {
+  const pass = new NoisemakerPass(createMockRenderer(() => false), { width: 64, height: 64 })
+  try {
+    const program = 'search synth\nnoise().write(o0)'
+    const firstGraph = await pass.compile(program)
+    const firstPipeline = pass.pipeline
+    assert.ok(firstPipeline)
+
+    // Compiling the same source again must not short-circuit: the returned graph is a new
+    // object, and the pipeline is replaced (the previous one disposed, not reused).
+    const secondGraph = await pass.compile(program)
+    assert.notEqual(secondGraph, firstGraph, 'an identical program still yields a fresh graph')
+    assert.notEqual(pass.pipeline, firstPipeline, 'an identical program still yields a fresh pipeline')
+    assert.equal(pass.graph, secondGraph)
+    assert.equal(pass.graph, pass.pipeline.graph, 'graph stays the active pipeline\'s graph')
+
+    // dispose() releases the pipeline *and* the graph/sourceIds that described it: reporting
+    // a graph whose pipeline is gone would advertise a program the pass cannot render.
+    const live = pass.pipeline
+    pass.dispose()
+    assert.equal(pass.pipeline, null)
+    assert.equal(pass.graph, null, 'dispose drops the released compilation')
+    assert.equal(pass.sourceIds, null, 'dispose drops the auto-detected inputs of the released graph')
+
+    const revived = await pass.compile(program)
+    assert.ok(revived, 'compile after dispose builds again')
+    assert.notEqual(pass.pipeline, live)
+    assert.equal(pass.graph, pass.pipeline.graph)
+    assert.deepEqual(pass.sourceIds, [])
+  } finally {
+    pass.dispose()
+  }
+})
+
+test('NoisemakerPass.compile lets only the newest program win when called concurrently', async () => {
+  const pass = new NoisemakerPass(createMockRenderer(() => false), { width: 64, height: 64 })
+  try {
+    const older = pass.compile('search synth\nnoise().write(o0)')
+    const newer = pass.compile('search synth\ncell().write(o0)')
+    const [olderGraph, newerGraph] = await Promise.all([older, newer])
+
+    // The superseded compile resolves null rather than attaching its pipeline.
+    assert.equal(olderGraph, null, 'a superseded compile reports no graph')
+    assert.ok(newerGraph, 'the newest compile reports its graph')
+    assert.equal(pass.graph, newerGraph)
+    assert.equal(pass.graph, pass.pipeline.graph, 'a superseded compile never replaces the active pipeline')
+
+    // setSize during the compile updates the pass; the new pipeline ends up at that size.
+    const sized = pass.compile('search synth\nnoise().write(o0)')
+    pass.setSize(128, 96)
+    await sized
+    assert.equal(pass.width, 128)
+    assert.equal(pass.pipeline.width, 128)
+    assert.equal(pass.pipeline.height, 96)
+  } finally {
+    pass.dispose()
+  }
+})
+
+test('NoisemakerPass.compile resizes the new pipeline when EffectComposer resizes during its init', async () => {
+  // The window the resize branch guards is narrow: the pass measures itself before
+  // createThreePipeline, EffectComposer may call setSize while that init is in flight,
+  // and only the post-init comparison notices. Reaching the window from outside needs
+  // the init to still be running, so the renderer's getContext (which the backend's
+  // init calls) resizes the pass exactly once, mid-init.
+  const base = createMockRenderer(() => false)
+  let armed = false
+  let resizeCalls = 0
+  const renderer = {
+    ...base,
+    getContext: () => {
+      if (armed) {
+        armed = false
+        pass.setSize(128, 96)
+        resizeCalls++
+      }
+      return base.getContext()
+    },
+  }
+  let pass
+  try {
+    pass = new NoisemakerPass(renderer, { width: 64, height: 64 })
+    await pass.compile('search synth\nnoise().write(o0)')
+    assert.equal(pass.pipeline.width, 64, 'the first pipeline starts at the pass size')
+
+    armed = true
+    const graph = await pass.compile('search synth\ncell().write(o0)')
+    assert.equal(resizeCalls, 1, 'the resize landed while the pipeline initialized')
+    assert.ok(graph)
+    assert.equal(pass.width, 128)
+    assert.equal(pass.height, 96)
+    // Without the post-init comparison the fresh pipeline would keep its 64x64 build
+    // size while the pass reports 128x96, so the composer would present a stale surface.
+    assert.equal(pass.pipeline.width, 128, 'a mid-init resize reaches the new pipeline')
+    assert.equal(pass.pipeline.height, 96)
+    assert.equal(pass.graph, pass.pipeline.graph)
+  } finally {
+    pass?.dispose()
+  }
+})

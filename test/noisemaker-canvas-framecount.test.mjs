@@ -159,3 +159,101 @@ test('NoisemakerCanvas._compile preserves _frameCount on failed recompile and re
     restore()
   }
 })
+
+test('first-frame stall protection flips exactly at the second drawn frame', async () => {
+  const restore = stubRenderer()
+  const originalWarn = console.warn
+  const warned = []
+  console.warn = (message) => {
+    const text = String(message)
+    if (text.includes('lost while it drew its first frames')) warned.push(text)
+  }
+  // Draw `frames` frames, then lose the context, and report the canvas. Both sides of
+  // the boundary are probed: the flag is `_frameCount < 2`, so one drawn frame must
+  // still skip the rebuild and two drawn frames must allow it.
+  const lostAfter = async (frames) => {
+    const canvas = makeCanvas()
+    const nc = new NoisemakerCanvas(canvas)
+    await nc.compile('search synth\nnoise().write(o0)')
+    nc.pipeline.render = () => {}
+    for (let i = 0; i < frames; i++) nc.renderFrame(i * 0.1)
+    assert.equal(nc._frameCount, frames)
+    canvas.setLost(true)
+    canvas.dispatch('webglcontextlost', { preventDefault() {} })
+    return nc
+  }
+  try {
+    // Zero frames drawn: a freshly compiled program that never drew is protected too.
+    const none = await lostAfter(0)
+    try {
+      assert.equal(none._frameCount, 0)
+      assert.equal(none._contextLostBeforeSecondFrame, true)
+      assert.equal(none._rebuildsAfterContextLoss(), false)
+      assert.equal(warned.length, 1, 'the skip is reported once, for a program that drew nothing')
+    } finally {
+      none.dispose() // clears the pending recovery timer so it cannot fire after the test
+    }
+
+    // One frame drawn: still protected, and the skip is reported once.
+    warned.length = 0
+    const early = await lostAfter(1)
+    try {
+      assert.equal(early._contextLostBeforeSecondFrame, true)
+      assert.equal(early._rebuildsAfterContextLoss(), false)
+      assert.equal(warned.length, 1, 'the skip is reported once, at the boundary that triggers it')
+    } finally {
+      early.dispose() // clears the pending recovery timer so it cannot fire after the test
+    }
+
+    // Two frames drawn: the protection is off and a rebuild is allowed, silently.
+    warned.length = 0
+    const drawn = await lostAfter(2)
+    try {
+      assert.equal(drawn._contextLostBeforeSecondFrame, false)
+      assert.equal(drawn._rebuildsAfterContextLoss(), true)
+      assert.equal(warned.length, 0, 'no skip warning once the program drew its second frame')
+    } finally {
+      drawn.dispose()
+    }
+  } finally {
+    console.warn = originalWarn
+    restore()
+  }
+})
+
+test('a non-integer frame count renders whole frames only, and a thrown draw stops the count there', async () => {
+  const restore = stubRenderer()
+  try {
+    const nc = new NoisemakerCanvas(makeCanvas())
+    await nc.compile('search synth\nnoise().write(o0)')
+
+    let draws = 0
+    nc.pipeline.render = () => { draws++ }
+    nc.renderFrames(0.25, 3.9)
+    assert.equal(draws, 3, '3.9 frames is three whole frames')
+    assert.equal(nc._frameCount, 3)
+
+    // A negative or non-numeric count loops zero times rather than throwing.
+    draws = 0
+    nc.renderFrames(0.25, -2)
+    nc.renderFrames(0.25, '4')
+    assert.equal(draws, 0)
+    assert.equal(nc._frameCount, 3)
+
+    // Counts advance only for frames actually drawn: the throw lands mid-loop.
+    let seen = 0
+    nc.pipeline.render = () => { if (++seen === 2) throw new Error('draw failed') }
+    assert.throws(() => nc.renderFrames(0.25, 5), /draw failed/)
+    assert.equal(nc._frameCount, 4, 'only the one frame that completed before the throw is counted')
+
+    // renderFrame with an unusable time still draws at t=0 and counts once.
+    const times = []
+    nc.pipeline.render = (t) => { times.push(t) }
+    nc.renderFrame(Number.NaN)
+    nc.renderFrame('0.5')
+    assert.deepEqual(times, [0, 0])
+    assert.equal(nc._frameCount, 6)
+  } finally {
+    restore()
+  }
+})
