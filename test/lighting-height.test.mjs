@@ -93,3 +93,32 @@ test('omitted heightTex falls back to inputTex, o2 binds instead of o1', { skip 
   assert.equal(named.inputs.heightMap, 'global_o2', 'heightMap follows the named surface o2')
   assert.equal(named.inputs.inputTex, 'node_2_out', 'inputTex is unaffected by the height surface')
 })
+
+// Boundary: a forward reference (o1 is written by a later step) still binds as a surface
+// id instead of resolving to the chain input, and a second lighting pass that omits
+// heightTex falls back to its own input — not to the previous pass's named surface.
+test('a forward-referenced height surface binds as an id, and a later pass keeps its own default', { skip }, async () => {
+  const core = await boot()
+
+  const forward = lightingPass(core.compileGraph([
+    'search synth, filter',
+    'noise().lighting(heightTex: read(o1)).write(o0)',
+    'noise().write(o1)',
+    'render(o0)',
+  ].join('\n')))
+  assert.equal(forward.inputs.heightMap, 'global_o1', 'the later-written surface still binds by id')
+  assert.equal(forward.inputs.inputTex, 'node_0_out')
+
+  const graph = core.compileGraph([
+    'search synth, filter',
+    'noise().write(o1)',
+    'noise().lighting(heightTex: read(o1)).lighting().write(o0)',
+    'render(o0)',
+  ].join('\n'))
+  const passes = graph.passes.filter(pass => pass.effectFunc === 'lighting')
+  assert.equal(passes.length, 2)
+  assert.equal(passes[0].inputs.heightMap, 'global_o1')
+  assert.equal(passes[1].inputs.heightMap, passes[1].inputs.inputTex, 'the second pass re-defaults')
+  assert.equal(passes[1].inputs.heightMap, passes[0].outputs.fragColor, 'default is its own chain input')
+  assert.notEqual(passes[1].inputs.heightMap, passes[0].inputs.heightMap, 'the named surface is not sticky')
+})

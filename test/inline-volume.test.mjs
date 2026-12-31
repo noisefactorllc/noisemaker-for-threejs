@@ -174,3 +174,21 @@ test('a skipped solid preserves the volume bound to render3d', { skip }, async (
   assert.deepEqual(blit.inputs, { src: 'node_2_out' })
   assert.deepEqual(blit.outputs, { color: 'global_o0' })
 })
+
+// Boundary: two 3D sources in one chain. render3d must inherit the *nearest* upstream
+// volume (the last noise3d), not the first one, and each source keeps its own size.
+test('render3d after two noise3d sources inherits the nearest volume', { skip }, async () => {
+  const { graph } = await compile('noise3d(volumeSize: x16).noise3d(volumeSize: x32).render3d().write(o0)')
+
+  const noise = funcs(graph, 'noise3d')
+  assert.equal(noise.length, 2)
+  assert.equal(noise[0].outputs.color, 'node_0_volumeCache')
+  assert.equal(noise[1].outputs.color, 'node_1_volumeCache')
+  assert.deepEqual(noise.map(pass => pass.uniforms.volumeSize), [16, 32], 'each source keeps its own size')
+
+  const render = funcs(graph, 'render3d')
+  assert.equal(render.length, 1)
+  assert.equal(render[0].inputs.volumeCache, 'node_1_volumeCache', 'nearest volume, not the first')
+  assert.equal(render[0].uniforms.volumeSize, 32, 'size follows the bound volume')
+  assert.equal(render[0].inheritsVolumeSize, true)
+})
