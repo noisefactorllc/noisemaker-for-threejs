@@ -1,6 +1,55 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import * as THREE from 'three'
+import { installOfflineEngine } from './support/offline-engine.mjs'
+
+// Resolve hooks must exist before `three` and the backend are imported; ESM hoists
+// static imports above this call, so both are imported dynamically instead. A
+// checkout with the real peer installed keeps `three: 'installed'` and every
+// assertion below then runs against the real package.
+const selection = installOfflineEngine()
+
+// The offline substitution lives in the support module only; nothing here
+// patches whatever `three` resolved to. When the real peer is installed this is
+// the real package and every primitive below is asserted, not reprovided.
+const THREE = await import('three')
+const usingStub = selection.three === 'stub'
+
+// What this suite actually exercises differs by checkout: with the real peer
+// installed every primitive comes from three, while the offline stub is narrower
+// (no Vector4.set / Color.getHex / WebGLCubeRenderTarget, so the doubles below
+// fill those in only when selection.three === 'stub'). Assert the contract that
+// is really in force, so neither branch is reported as the other and neither is
+// skipped.
+test('three primitives exercised by this suite match the selected package', () => {
+  if (usingStub) {
+    const target = new THREE.WebGLRenderTarget(8, 4)
+    assert.equal(target.width, 8)
+    assert.ok(target.texture, 'stub render target must expose .texture for FBO seeding')
+    assert.equal(new THREE.Color(0x112233).value, 0x112233)
+    assert.equal(typeof THREE.Color.prototype.copy, 'function')
+    // The offline fixture has no cube render target at all, which is exactly why
+    // sharedRenderer() uses the local stand-in there; an installed three supplies
+    // the real class and the assertion below pins the difference.
+    assert.equal(typeof THREE.WebGLCubeRenderTarget, 'undefined')
+    const host = new stubCubeTarget(32)
+    assert.equal(host.isWebGLCubeRenderTarget, true)
+    assert.deepEqual([host.width, host.height], [32, 32])
+    return
+  }
+  assert.equal(typeof THREE.Color.prototype.getHex, 'function')
+  assert.equal(typeof THREE.Vector4.prototype.set, 'function')
+  assert.equal(typeof THREE.WebGLCubeRenderTarget, 'function')
+  assert.equal(new THREE.WebGLCubeRenderTarget(32).isWebGLCubeRenderTarget, true)
+})
+
+// Stub-only gap fill, never applied to an installed three: _applyPassViewport()
+// builds a Vector4 and calls set() on it, which the real prototype provides.
+if (usingStub) {
+  THREE.Vector4.prototype.set ??= function set (x, y, z, w) {
+    this.x = x; this.y = y; this.z = z; this.w = w
+    return this
+  }
+}
 
 globalThis.HTMLElement = globalThis.HTMLElement || class {}
 globalThis.customElements = globalThis.customElements || {
@@ -18,6 +67,18 @@ globalThis.document = globalThis.document || {
 
 const { ThreeBackend } = await import('../src/backend/three-backend.js')
 
+// Stub-only local stand-ins for the primitives the offline fixture lacks. Gated
+// on selection.three === 'stub' so an installed three is never shadowed:
+// `sharedRenderer()` builds the real class when it is not the stub, and `toHex`
+// prefers the real Color.getHex().
+const stubCubeTarget = class {
+  constructor (size) {
+    this.width = size
+    this.height = size
+    this.isWebGLCubeRenderTarget = true
+  }
+}
+
 function makeTrackingRenderer({ withStateViewport = true, withClearGetters = true, declaredBlockSize = 16 } = {}) {
   const calls = []
   const propsMap = new WeakMap()
@@ -26,6 +87,16 @@ function makeTrackingRenderer({ withStateViewport = true, withClearGetters = tru
   let texCounter = 1
   let currentClearColor = new THREE.Color(0x112233)
   let currentClearAlpha = 0.75
+  // The double has to answer what the backend writes back through
+  // setClearColor()/getClearColor(). Real three exposes Color.getHex(); the
+  // stub keeps the constructor value on `.value`. Only the stub is read from
+  // `.value`; an installed three must report through getHex() or this throws.
+  const toHex = (color) => {
+    if (typeof color?.getHex === 'function') return color.getHex()
+    if (!usingStub) throw new TypeError('three Color has no getHex(); clear-color restore cannot be observed')
+    if (typeof color?.value === 'number') return color.value
+    throw new TypeError(`offline stub Color carries no value: ${String(color)}`)
+  }
 
   const gl = {
     FRAMEBUFFER: 0x8d40,
@@ -109,9 +180,13 @@ function makeTrackingRenderer({ withStateViewport = true, withClearGetters = tru
       calls.push(['setRenderTarget', target ? `${target.width}x${target.height}` : null])
     },
     setClearColor(color, alpha = 1) {
-      currentClearColor = new THREE.Color(color)
+      // Real three normalises whatever it is handed (number, string or Color)
+      // into its own Color; the stub's constructor stores a Color argument
+      // as-is, so accept an already-built Color instead of re-wrapping it.
+      const next = color instanceof THREE.Color ? color : new THREE.Color(color)
+      currentClearColor = next
       currentClearAlpha = alpha
-      calls.push(['setClearColor', currentClearColor.getHex(), alpha])
+      calls.push(['setClearColor', toHex(next), alpha])
     },
     clear(color, depth, stencil) {
       calls.push(['renderer.clear', Boolean(color), Boolean(depth), Boolean(stencil)])
@@ -137,7 +212,7 @@ function makeTrackingRenderer({ withStateViewport = true, withClearGetters = tru
     gl,
     calls,
     bufferDataCalls,
-    getClearColorHex: () => currentClearColor.getHex(),
+    getClearColorHex: () => toHex(currentClearColor),
     getClearAlpha: () => currentClearAlpha,
   }
 }
@@ -445,7 +520,7 @@ test('packUniformsWithLayout respects structSize and minSize for byte-offset lay
 function sharedRenderer() {
   const fixture = makeTrackingRenderer()
   const { renderer } = fixture
-  const host = new THREE.WebGLCubeRenderTarget(32)
+  const host = usingStub ? new stubCubeTarget(32) : new THREE.WebGLCubeRenderTarget(32)
   let active = [host, 3, 2]
   renderer.xr = { enabled: true }
   renderer.getRenderTarget = () => active[0]

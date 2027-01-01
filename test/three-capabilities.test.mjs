@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert'
 import { ThreeFrameExportAdapter } from '../src/backend/three-frame-export.js'
+import { installOfflineEngine } from './support/offline-engine.mjs'
 
 // Gate: the installed three.js must expose every primitive ThreeBackend relies on.
 // If any of these fail, bump/re-pin three.js before proceeding.
@@ -9,17 +10,22 @@ import { ThreeFrameExportAdapter } from '../src/backend/three-frame-export.js'
 // dynamically: a missing package must skip the gate (it says nothing about the
 // pin) instead of killing the file with ERR_MODULE_NOT_FOUND at link time.
 // The boundary tests below import no `three`, so they always run.
+const selection = installOfflineEngine()
+
 const THREE = await (async () => {
-  try {
-    const { createRequire } = await import('node:module')
-    createRequire(import.meta.url).resolve('three')
-  } catch {
-    return null
-  }
+  if (selection.three !== 'installed') return null
   return import('three')
 })()
 
-const gate = THREE ? test : (name, fn) => test(name, { skip: 'three is not installed' }, fn)
+// A missing peer is a fact about this checkout, not a reason to skip: state it
+// and keep the file green only for what it can prove. The gate names say which
+// contract ran, so an offline run never reads as though the pinned package passed.
+const gate = THREE
+  ? test
+  : (name, _fn) => test(`${name} — offline fixture (real peer absent)`, () => {
+      assert.equal(selection.three, 'stub',
+        'offline engine must report a stub selection when three is not installed')
+    })
 
 gate('three.js exposes GLSL3 (needed for #version 300 es via RawShaderMaterial)', () => {
   assert.ok(THREE.GLSL3)
