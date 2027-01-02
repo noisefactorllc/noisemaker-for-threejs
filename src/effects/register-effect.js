@@ -257,6 +257,11 @@ export async function registerEffectInstance (core, ns, eff, instance, allChoice
   const identity = effectIdentity(core, ns, eff, instance.func || eff)
   if (identity.error) throw new Error(`Effect ${ns}.${eff}: ${identity.error}`)
   const func = identity.func
+  // `instance` is usually a module-export singleton, so this write is visible to every later
+  // reader. It stays a plain, ENUMERABLE data property: callers spread the definition and
+  // ship it through JSON, and both must see the registered namespace like any other field.
+  // Test isolation must not be bought by making a production field non-enumerable — a
+  // comparison that trips over the extra field normalizes it, not the registration path.
   if (!instance.namespace) instance.namespace = ns
 
   // Validate every global spec and the choice sink BEFORE any registry mutation. buildOpArgs

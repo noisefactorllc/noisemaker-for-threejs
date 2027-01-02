@@ -1,22 +1,12 @@
-import { after, test } from 'node:test'
+import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
-import { fileURLToPath } from 'node:url'
-import { bootEngine } from '../vendor/engine.mjs'
+import { bootEngine } from './support/offline-canvas-engine.mjs'
 
+// These races never touch the GPU: the pipeline init is intercepted before it runs. Booting
+// from the committed export-kit engine (rather than the git-ignored fetched cache) keeps the
+// suite runnable on a plain checkout while still driving the published pre.27 engine, its
+// manifest and every effect mini-bundle.
 await bootEngine()
-
-const originalFetch = globalThis.fetch
-globalThis.fetch = async (url) => {
-  const data = await readFile(fileURLToPath(String(url)), 'utf8')
-  return {
-    ok: true,
-    status: 200,
-    json: async () => JSON.parse(data),
-    text: async () => data,
-  }
-}
-after(() => { globalThis.fetch = originalFetch })
 
 const { Pipeline, loadEffectsForDsl } = await import('../src/engine-browser.js')
 const { NoisemakerTexture } = await import('../src/integration/texture.js')

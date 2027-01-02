@@ -16,17 +16,64 @@
 // leave every mini-bundle as ERR_MODULE_NOT_FOUND; compileGraph then sees no registered effect
 // and a valid program fails with ERR_COMPILATION_FAILED.
 import { readFileSync, existsSync } from 'node:fs'
-import { registerHooks } from 'node:module'
+import { findPackageJSON, registerHooks } from 'node:module'
 import { fileURLToPath } from 'node:url'
 
+const VENDOR = new URL('../../vendor/noisemaker/', import.meta.url)
+const VENDOR_HREF = VENDOR.href
 const KIT = new URL('../../export-kit/engine/', import.meta.url).href
-const CORE = new URL('noisemaker-shaders-core.esm.min.js', KIT).href
+
+// The fetch cache is git-ignored, so a plain checkout only has the committed kit. The
+// cache marker is `stable-source-inputs.json`: vendor/fetch.sh writes it with the rest of
+// the reviewed inputs. When it is present the cache is authoritative — every module is
+// loaded from its real path, so a test that compares two engine locations really compares
+// two files. Remapping is only a fallback for checkouts without the cache.
+const CACHE = existsSync(fileURLToPath(new URL('stable-source-inputs.json', VENDOR)))
+
+const ENGINE = CACHE ? VENDOR_HREF : KIT
+const CORE = CACHE
+  ? new URL('noisemaker-shaders-core.esm.js', ENGINE).href
+  : new URL('noisemaker-shaders-core.esm.min.js', KIT).href
 
 // vendor/noisemaker/noisemaker-shaders-core.esm.js -> export-kit/engine/....esm.min.js
 function toKit (url) {
-  return url
-    .replace('/vendor/noisemaker/', '/export-kit/engine/')
-    .replace(/noisemaker-shaders-core\.esm\.js$/, 'noisemaker-shaders-core.esm.min.js')
+  if (!url.startsWith(VENDOR_HREF)) return url
+  return KIT + url
+    .slice(VENDOR_HREF.length)
+    .replace(/^noisemaker-shaders-core\.esm\.js$/, 'noisemaker-shaders-core.esm.min.js')
+}
+
+// Only this checkout's own (missing) cache is redirected. A path that merely contains
+// '/vendor/noisemaker/' — a fixture, a temp copy, an absolute URL of a real fetched file —
+// is left alone, so two engine locations never collapse onto one module instance.
+function mapsToKit (url) {
+  return !CACHE && url.startsWith(VENDOR_HREF)
+}
+
+// `three` is an npm peer dependency and a zero-dependency checkout has no node_modules, so the
+// integration sources cannot be imported at all. Substituting an inert class surface is a
+// fallback for that case ONLY: when a real installation is resolvable from here, the hook must
+// stay out of the way so the suites exercise the installed package instead of a stub.
+//
+// The presence probe must NOT go through the import resolver. The hook below implements the
+// bare 'three' substitution, so after bootEngine() `import.meta.resolve('three')` answers with
+// the stub URL: a resolver-based probe reports a phantom installation, and a test comparing two
+// such probes only compares two stubbed answers. `findPackageJSON` walks node_modules on disk
+// and never consults module hooks, so it reports the installation itself. (Node without that
+// export cannot claim an installation — fail closed to the stub.)
+export const THREE_PRESENT = (() => {
+  try {
+    return typeof findPackageJSON === 'function' &&
+      Boolean(findPackageJSON('three', import.meta.url))
+  } catch {
+    return false
+  }
+})()
+
+// The hook's whole decision, factored out so a test can pin it without booting the engine.
+// Only the BARE 'three' specifier is ever substituted, and only when no installation resolves.
+export function stubsThree (specifier, present = THREE_PRESENT) {
+  return specifier === 'three' && !present
 }
 
 const THREE_STUB = `
@@ -145,7 +192,8 @@ export async function bootEngine () {
   if (_booted) return _booted
 
   globalThis.fetch = async (url) => {
-    const path = fileURLToPath(toKit(String(url)))
+    const target = String(url)
+    const path = fileURLToPath(mapsToKit(target) ? toKit(target) : target)
     try {
       const data = readFileSync(path, 'utf8')
       return { ok: true, status: 200, json: async () => JSON.parse(data), text: async () => data }
@@ -156,12 +204,13 @@ export async function bootEngine () {
 
   registerHooks({
     resolve (specifier, context, nextResolve) {
-      if (specifier === 'three') return { url: stub(THREE_STUB), shortCircuit: true }
+      if (stubsThree(specifier)) return { url: stub(THREE_STUB), shortCircuit: true }
       // Relative specifiers ('../vendor/noisemaker/effects/synth/noise.js') must be resolved
-      // against their importer before the mapping applies; absolute file URLs pass through.
+      // against their importer before the mapping applies; absolute file URLs pass through
+      // unless they point at this checkout's own missing cache.
       if (specifier.includes('/vendor/noisemaker/')) {
         const absolute = new URL(specifier, context.parentURL).href
-        return { url: toKit(absolute), shortCircuit: true }
+        if (mapsToKit(absolute)) return { url: toKit(absolute), shortCircuit: true }
       }
       return nextResolve(specifier, context)
     },
@@ -173,15 +222,16 @@ export async function bootEngine () {
   )
   await bootCore(core)
 
+  const manifestBase = new URL('effects/', ENGINE)
   const manifest = JSON.parse(
-    readFileSync(fileURLToPath(new URL('effects/manifest.json', KIT)), 'utf8'),
+    readFileSync(fileURLToPath(new URL('manifest.json', manifestBase)), 'utf8'),
   )
   const allChoices = {}
   for (const id of Object.keys(manifest)) {
     const [ns, eff] = id.split('/')
     let mod
     try {
-      mod = await import(new URL(`effects/${ns}/${eff}.js`, KIT).href)
+      mod = await import(new URL(`${ns}/${eff}.js`, manifestBase).href)
     } catch (err) {
       process.stderr.write(`[offline-engine] skip ${id}: ${err?.message || err}\n`)
       continue
@@ -194,4 +244,6 @@ export async function bootEngine () {
   return _booted
 }
 
-export { KIT, CORE }
+// Exported so a test can prove a module URL it imports is NOT redirected by the hook
+// above instead of trusting that a published/shipped comparison stays a real comparison.
+export { KIT, CORE, CACHE, ENGINE, mapsToKit }
