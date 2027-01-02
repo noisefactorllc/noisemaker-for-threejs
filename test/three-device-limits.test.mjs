@@ -120,6 +120,7 @@ function makeGl({
   maxColorBytes = 32,
   framebufferAvailable = true,
   textureFailureAt = -1,
+  textureThrowAt = -1,
   probeError = false,
   maxDrawBuffers = 8,
 } = {}) {
@@ -184,6 +185,10 @@ function makeGl({
     },
     deleteFramebuffer(framebuffer) { deletedFramebuffers.push(framebuffer) },
     createTexture() {
+      if (textureAllocationCount === textureThrowAt) {
+        textureAllocationCount++
+        throw new Error('context lost')
+      }
       if (textureAllocationCount++ === textureFailureAt) {
         errors.push(this.OUT_OF_MEMORY)
         return null
@@ -373,6 +378,32 @@ test('probeColorBytesPerSample treats a non-finite draw-buffer count as zero dra
   await nanBackend.init()
   assert.equal(nanBackend.capabilities.maxColorBytesPerSample, 16)
   assert.deepEqual(nanGl.errors, [])
+})
+
+test('probeColorBytesPerSample restores state and frees the probe framebuffer when GL throws mid-probe', async () => {
+  // A lost context makes createTexture throw rather than return null. The inner
+  // finally must still free the textures allocated so far (2 here), and the outer
+  // finally must still delete the probe framebuffer and hand back the caller's
+  // read/draw/texture bindings — otherwise three.js keeps a dangling FBO and the
+  // probe texture bound. The throw is not swallowed: the caller sees it.
+  const harness = makeGl({ maxColorBytes: 64, textureThrowAt: 2 })
+  const backend = new ThreeBackend({ getContext: () => harness.gl })
+
+  assert.throws(() => backend.probeColorBytesPerSample(4), /context lost/)
+  assert.equal(harness.deletedTextures.length, 2, 'the two textures already attached are freed')
+  assert.equal(harness.deletedFramebuffers.length, 1, 'the probe framebuffer is deleted')
+  assert.deepEqual(harness.bindings(), {
+    readBinding: harness.readFramebuffer,
+    drawBinding: harness.drawFramebuffer,
+    textureBinding: harness.boundTexture,
+  }, 'the throw path still returns every binding it borrowed')
+  assert.deepEqual(harness.errors, [], 'no GL error is left queued for three.js to trip over')
+
+  // The budget stays at the verified floor because no combo completed: the throw
+  // happens before checkFramebufferStatus, so nothing may be reported as usable.
+  const retry = makeGl({ maxColorBytes: 64 })
+  const retryBackend = new ThreeBackend({ getContext: () => retry.gl })
+  assert.equal(retryBackend.probeColorBytesPerSample(4), 64, 'a healthy context still probes normally')
 })
 
 test('probeColorBytesPerSample treats a whole draw-buffer count as an inclusive attachment bound', async () => {

@@ -85,6 +85,83 @@ function stripComments (dsl) {
 }
 
 /**
+ * Rewrite *structural* lone-CR line breaks to LF, leaving quoted spans byte-exact.
+ *
+ * The engine core splits lines on LF only, so a document authored with classic-Mac
+ * endings reaches it as a single line: `1\rperlin()` is read as part of the version
+ * and a `//` comment swallows the rest of the program. A blanket
+ * `replace(/\r\n?/g, '\n')` is not the answer: a CR inside a string literal is data,
+ * and turning it into a raw LF makes the lexer reject the program (L002). CRLF is
+ * already split correctly by the core, so only a *lone* CR is touched, and quoted
+ * spans and comments are tracked so a quote in prose (`// don't`) is never adopted
+ * as the start of a literal.
+ */
+function normalizeLoneCarriageReturns (text) {
+  if (!/\r(?!\n)/.test(text)) return text
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    // A line comment runs to the break; its body is prose, so track it only to
+    // find where the structural break is.
+    if (ch === '/' && text[i + 1] === '/') {
+      out += '//'
+      i += 2
+      while (i < text.length && text[i] !== '\r' && text[i] !== '\n') out += text[i++]
+      i-- // let the outer loop land on the break and normalize it
+      continue
+    }
+    // A block comment is code-adjacent, not prose: a `"` inside it must not open a
+    // literal span, or everything after the comment would be treated as quoted.
+    if (ch === '/' && text[i + 1] === '*') {
+      out += '/*'
+      i += 2
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) {
+        if (text[i] === '\r' && text[i + 1] !== '\n') { out += '\n'; i++; continue }
+        out += text[i++]
+      }
+      if (i < text.length) { out += '*/'; i += 2 }
+      i--
+      continue
+    }
+    // A triple-quoted span is raw text: the core lexer's `"""` scan does no escape
+    // processing, so it ends only at the next `"""`. Check it before the single
+    // quote branch, or the first `"` would open a one-character span and every
+    // CR after it would be rewritten as structural.
+    if (ch === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+      out += '"""'
+      i += 2
+      for (i++; i < text.length; i++) {
+        if (text[i] === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+          out += '"""'
+          i += 2
+          break
+        }
+        out += text[i]
+      }
+      continue
+    }
+    // A quoted span is data: copy it byte-for-byte, honouring backslash escapes.
+    if (ch === '"' || ch === "'" || ch === '`') {
+      out += ch
+      for (i++; i < text.length; i++) {
+        const c = text[i]
+        out += c
+        if (c === '\\' && i + 1 < text.length) { out += text[i + 1]; i++; continue }
+        if (c === ch) break
+      }
+      continue
+    }
+    if (ch === '\r') {
+      out += '\n'
+      if (text[i + 1] === '\n') i++ // CRLF is already one break to the core
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
+/**
  * Extract the 1.x `shaders` pragma version from DSL source, delegating to
  * `core.extractShadersPragma` when the vendored core provides it.
  */
@@ -98,7 +175,11 @@ export function extractShadersPragma(dsl, core = null) {
     // with the same pattern `parseShadersPragma` enforces, so a malformed unit
     // (`9`, `1.`, `latest`) is treated as no pragma instead of failing later with
     // an unhelpful URL error or a bogus `shaders` tag on the graph.
-    const fromCore = core.extractShadersPragma(source)
+    // The core splits lines on LF only, so a lone-CR document would be read as one
+    // line and either misparse (`P014`) or silently drop the pragma (null, i.e. the
+    // 2.x lane). Normalizing structural breaks first makes it read exactly as its LF
+    // twin — and a genuine refusal still surfaces as P014.
+    const fromCore = core.extractShadersPragma(normalizeLoneCarriageReturns(source))
     if (typeof fromCore !== 'string') return null
     return SHADERS_PRAGMA_PATTERN.test(fromCore) ? fromCore : null
   }
@@ -399,10 +480,17 @@ export async function compileDslForHost(core, dsl, {
   // The core lexer/JSON intake rejects a leading U+FEFF (`Unexpected character
   // '\uFEFF' at line 1 col 1`), so normalize once here: every compile path —
   // 2.x direct, 1.x pragma, and the effect-intake scan — sees BOM-free text.
-  const source = stripBom(dsl)
+  // Lone-CR documents are retargeted to LF in the same step, so the text that was
+  // *classified* and the text that is *compiled* are the same: normalizing only
+  // inside the extractor left `compileGraph` reading a one-line document and failing
+  // P014 on a program whose pragma had just been accepted.
+  const source = normalizeLoneCarriageReturns(stripBom(dsl))
   const pragmaVersion = extractShadersPragma(source, core)
   if (!pragmaVersion) {
-    if (loadEffectsForDsl) await loadEffectsForDsl(source)
+    // The loader is a host callback and keeps seeing the authored text (minus the
+    // BOM); the core's effect scan reads CR, CRLF and LF alike. Only the compiler
+    // below needs the normalized breaks.
+    if (loadEffectsForDsl) await loadEffectsForDsl(stripBom(dsl))
     return applyAllocationPlan(core.compileGraph(source))
   }
 

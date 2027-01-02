@@ -109,6 +109,83 @@ function stripComments (dsl) {
   return out
 }
 
+/**
+ * Rewrite *structural* lone-CR line breaks to LF, leaving quoted spans byte-exact.
+ *
+ * The engine core splits lines on LF only, so a document authored with classic-Mac
+ * endings reaches it as a single line: `1\rperlin()` is read as part of the version
+ * and a `//` comment swallows the rest of the program. A blanket
+ * `replace(/\r\n?/g, '\n')` is not the answer: a CR inside a string literal is data,
+ * and turning it into a raw LF makes the lexer reject the program (L002). CRLF is
+ * already split correctly by the core, so only a *lone* CR is touched, and quoted
+ * spans and comments are tracked so a quote in prose (`// don't`) is never adopted
+ * as the start of a literal.
+ */
+function normalizeLoneCarriageReturns (text) {
+  if (!/\r(?!\n)/.test(text)) return text
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]
+    // A line comment runs to the break; its body is prose, so track it only to
+    // find where the structural break is.
+    if (ch === '/' && text[i + 1] === '/') {
+      out += '//'
+      i += 2
+      while (i < text.length && text[i] !== '\r' && text[i] !== '\n') out += text[i++]
+      i-- // let the outer loop land on the break and normalize it
+      continue
+    }
+    // A block comment is code-adjacent, not prose: a `"` inside it must not open a
+    // literal span, or everything after the comment would be treated as quoted.
+    if (ch === '/' && text[i + 1] === '*') {
+      out += '/*'
+      i += 2
+      while (i < text.length && !(text[i] === '*' && text[i + 1] === '/')) {
+        if (text[i] === '\r' && text[i + 1] !== '\n') { out += '\n'; i++; continue }
+        out += text[i++]
+      }
+      if (i < text.length) { out += '*/'; i += 2 }
+      i--
+      continue
+    }
+    // A triple-quoted span is raw text: the core lexer's `"""` scan does no escape
+    // processing, so it ends only at the next `"""`. Check it before the single
+    // quote branch, or the first `"` would open a one-character span and every
+    // CR after it would be rewritten as structural.
+    if (ch === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+      out += '"""'
+      i += 2
+      for (i++; i < text.length; i++) {
+        if (text[i] === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
+          out += '"""'
+          i += 2
+          break
+        }
+        out += text[i]
+      }
+      continue
+    }
+    // A quoted span is data: copy it byte-for-byte, honouring backslash escapes.
+    if (ch === '"' || ch === "'" || ch === '`') {
+      out += ch
+      for (i++; i < text.length; i++) {
+        const c = text[i]
+        out += c
+        if (c === '\\' && i + 1 < text.length) { out += text[i + 1]; i++; continue }
+        if (c === ch) break
+      }
+      continue
+    }
+    if (ch === '\r') {
+      out += '\n'
+      if (text[i + 1] === '\n') i++ // CRLF is already one break to the core
+      continue
+    }
+    out += ch
+  }
+  return out
+}
+
 export function extractShadersPragma(dsl, core = null) {
   if (typeof dsl !== 'string') return null
   // A leading UTF-8 BOM would hide the `search`/`shaders` directives from every
@@ -119,7 +196,11 @@ export function extractShadersPragma(dsl, core = null) {
     // has to read as "no pragma", exactly as the runtime copy and the scan below do.
     // Returning it unvalidated sent a bogus version into source resolution and tagged
     // the compiled graph with a `shaders` value the grammar never allows.
-    const fromCore = core.extractShadersPragma(source)
+    // The core splits lines on LF only, so a lone-CR document would be read as one
+    // line and either misparse (`P014`) or silently drop the pragma (null, i.e. the
+    // 2.x lane). Normalizing structural breaks first makes it read exactly as its LF
+    // twin — and a genuine refusal still surfaces as P014.
+    const fromCore = core.extractShadersPragma(normalizeLoneCarriageReturns(source))
     if (typeof fromCore !== 'string') return null
     return SHADERS_PRAGMA_PATTERN.test(fromCore) ? fromCore : null
   }
@@ -217,10 +298,20 @@ export async function compileDslForHost(core, dsl, {
   // The core lexer rejects a leading U+FEFF (`Unexpected character '\uFEFF' at
   // line 1 col 1`), so normalize once: every compile path sees BOM-free text.
   const text = stripBom(dsl)
-  const pragmaVersion = extractShadersPragma(text, core)
+  // Classify and compile the *same* text. The extractor is CR-tolerant, but
+  // `core.compileGraph` below is not: it splits lines on LF only, so handing it a
+  // lone-CR document would read the whole program as one line and fail P014 (or
+  // report the wrong line/column). Normalizing the structural breaks here makes a
+  // CR document behave exactly like its LF twin on both lanes, and leaves LF text
+  // byte-identical (the helper early-returns when no lone CR is present).
+  const normalized = normalizeLoneCarriageReturns(text)
+  const pragmaVersion = extractShadersPragma(normalized, core)
   if (!pragmaVersion) {
+    // The loader is a host callback and keeps seeing the authored text (minus the
+    // BOM); the core's effect scan reads CR, CRLF and LF alike. Only the compiler
+    // below needs the normalized breaks.
     if (loadEffectsForDsl) await loadEffectsForDsl(text)
-    return core.compileGraph(text)
+    return core.compileGraph(normalized)
   }
 
   const source = resolveShadersPragmaSource(pragmaVersion, { legacyShadersOrigin, legacyShadersProvider })
@@ -249,7 +340,10 @@ export async function compileDslForHost(core, dsl, {
   if (typeof core.registerLegacyManifestStarterOps === 'function') {
     core.registerLegacyManifestStarterOps(edition)
   }
-  const graph = core.withLegacyEdition(edition, () => core.compileGraph(text))
+  // Same reason as the 2.x path above: the 1.x lane must compile the normalized
+  // text, not the raw CR document, or the edition's own parse fails where its LF
+  // twin succeeds.
+  const graph = core.withLegacyEdition(edition, () => core.compileGraph(normalized))
   if (graph && typeof graph === 'object' && !graph.shaders) {
     graph.shaders = pragmaVersion
   }
