@@ -128,7 +128,7 @@ test('the three stub is used only when no installation is resolvable', () => {
   // resolver probes therefore proves nothing; an installed package would look absent and a
   // stubbed run would look like coverage. `findPackageJSON` walks node_modules and never
   // consults module hooks, so it is the fact both sides must agree on.
-  let installed = false
+  let installed
   try {
     installed = typeof findPackageJSON === 'function' &&
       Boolean(findPackageJSON('three', import.meta.url))
