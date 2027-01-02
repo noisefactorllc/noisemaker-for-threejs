@@ -17,4 +17,8 @@ export class BufferGeometry {
   constructor() { this.attributes = {}; this.boundingSphere = null }
   setAttribute(name, attribute) { this.attributes[name] = attribute; return this }
   getAttribute(name) { return this.attributes[name] }
+  // Real three dispatches 'dispose' here so the renderer frees the GPU buffers. No
+  // counter: tests wrap the own instance and forward to this method, so the assertions
+  // hold against the installed package too instead of only against this stub.
+  dispose() {}
 }

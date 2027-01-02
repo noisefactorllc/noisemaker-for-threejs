@@ -149,3 +149,69 @@ test('uniform scans tolerate non-string and empty input', () => {
   assert.deepEqual(parseUniformSizes(''), {})
   assert.deepEqual(parseUniformTypes(''), {})
 })
+
+test('fullscreenTriangle allocates a fresh, self-contained geometry per call', () => {
+  // The triangle is the fullscreen draw geometry for a backend instance, so a shared
+  // instance or a shared attribute array would let one backend's buffer update or
+  // dispose rewrite another's draw. Each call must own its storage.
+  const a = fullscreenTriangle()
+  const b = fullscreenTriangle()
+  assert.notEqual(a, b, 'each call allocates its own geometry')
+  const attrA = a.getAttribute('position')
+  const attrB = b.getAttribute('position')
+  assert.notEqual(attrA, attrB, 'each geometry owns its own attribute')
+  assert.notEqual(attrA.array, attrB.array, 'each geometry owns its vertex array')
+  assert.deepEqual(Array.from(attrA.array), [-1, -1, 3, -1, -1, 3])
+  assert.equal(attrA.itemSize, 2)
+
+  // A fixed bounding sphere keeps frustum culling from reading a NaN radius off vec2 data.
+  assert.ok(a.boundingSphere, 'boundingSphere is set')
+  assert.ok(Number.isFinite(a.boundingSphere.radius), `radius is finite, got ${a.boundingSphere?.radius}`)
+
+  // Mutating one geometry must not leak into the next allocation.
+  attrA.array[0] = 42
+  assert.equal(fullscreenTriangle().getAttribute('position').array[0], -1)
+
+  // The backend disposes this geometry in destroy(); release must be repeatable
+  // (destroy can run on an init failure and again on a later user dispose).
+  assert.equal(typeof a.dispose, 'function', 'the geometry is releasable')
+  a.dispose()
+  a.dispose()
+})
+
+test('each fullscreenTriangle allocation releases independently of its siblings', () => {
+  // A pool shared between backend instances would make one destroy() free the other's
+  // draw geometry. Release each allocation and confirm only that one is freed, then
+  // confirm the release is idempotent per allocation.
+  // Count releases per instance through a wrapper that forwards to the original
+  // dispose(): the installed three package exposes only `dispose()` (no per-instance
+  // counter), so a stub-only property would assert something a real checkout lacks.
+  const countDisposals = (geometry) => {
+    const original = geometry.dispose
+    let calls = 0
+    geometry.dispose = function (...args) { calls += 1; return original.apply(this, args) }
+    return () => calls
+  }
+
+  const first = fullscreenTriangle()
+  const second = fullscreenTriangle()
+  const firstCalls = countDisposals(first)
+  const secondCalls = countDisposals(second)
+
+  first.dispose()
+  assert.equal(firstCalls(), 1, 'release touched only the disposed allocation')
+  assert.equal(secondCalls(), 0, 'the sibling allocation is still live')
+
+  // destroy() can run twice (an init failure, then a user dispose). three's dispose()
+  // only dispatches an event and the renderer frees each geometry once, so the repeat
+  // call is a repeated notification rather than a second free.
+  first.dispose()
+  assert.equal(firstCalls(), 2, 'a repeat release is observed, not silently swallowed')
+  assert.equal(secondCalls(), 0)
+
+  // The storage survives a release, so a later allocation cannot alias it.
+  second.dispose()
+  assert.equal(secondCalls(), 1)
+  assert.deepEqual(Array.from(first.getAttribute('position').array), [-1, -1, 3, -1, -1, 3])
+  assert.deepEqual(Array.from(second.getAttribute('position').array), [-1, -1, 3, -1, -1, 3])
+})

@@ -163,6 +163,48 @@ test('destroy() releases depth renderbuffers not reclaimed per-texture', () => {
   assert.ok(deletedRenderbuffers.includes(renderbuffers[0]))
 })
 
+test('destroy() releases the backend fullscreen geometry and cached triangle geometries once', () => {
+  const { renderer } = makeMockRenderer()
+  let renders = 0
+  renderer.render = () => { renders += 1 }
+  const backend = new ThreeBackend(renderer)
+
+  // The backend owns the fullscreen triangle from construction; it is the draw geometry
+  // for every present. destroy() must free it, once.
+  assert.ok(backend.geometry, 'the backend allocated its fullscreen geometry')
+  const owned = backend.geometry
+
+  // Drive the triangle-geometry cache through the public draw path at two counts.
+  const pass = (count) => ({ id: 't', count, outputs: { color: 'o0' } })
+  const material = new THREE.RawShaderMaterial()
+  backend.executeTriangles(pass(3), { globalUniforms: {} }, material)
+  backend.executeTriangles(pass(6), { globalUniforms: {} }, material)
+  assert.ok(renders >= 2, 'the draw path rendered through the mocked renderer')
+  assert.equal(backend._triGeoCache.size, 2, 'one cached geometry per vertex count')
+  const cached = [...backend._triGeoCache.values()]
+  assert.ok(!cached.includes(owned), 'the cached geometries are distinct from the owned one')
+
+  // Count releases per geometry without depending on the stub's event plumbing.
+  const released = new Map()
+  for (const geo of [owned, ...cached]) {
+    const original = geo.dispose.bind(geo)
+    geo.dispose = () => { released.set(geo, (released.get(geo) || 0) + 1); original() }
+  }
+
+  backend.destroy()
+  assert.equal(released.get(owned), 1, 'the owned fullscreen geometry was released once')
+  for (const geo of cached) assert.equal(released.get(geo), 1, 'each cached geometry was released once')
+  assert.equal(backend._triGeoCache.size, 0, 'the triangle cache is emptied')
+
+  // A second destroy() re-notifies the owned geometry (a plain dispose dispatch, which
+  // three tolerates) but must not release an already-cleared cache entry again: the
+  // GL-level frees live in destroyTexture/releaseProgram, which the tests below pin.
+  backend.destroy()
+  assert.equal(released.get(owned), 2, 'the owned geometry is disposed again, never skipped silently')
+  for (const geo of cached) assert.equal(released.get(geo), 1, 'a cleared cache is not re-released')
+  assert.equal(backend._triGeoCache.size, 0)
+})
+
 test('uploadDataTexture releases a replaced owned render target', () => {
   const { renderer } = makeMockRenderer()
   const backend = new ThreeBackend(renderer)
@@ -529,4 +571,73 @@ test('executeTriangles maps pass.cullMode to Three.js material.side', () => {
   } finally {
     backend.destroy()
   }
+})
+
+test('destroy() releases each owned resource once and a repeat call frees nothing again', () => {
+  const { renderer, renderbuffers, deletedRenderbuffers, deletedTextures } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+
+  // One render target with an attached mesh-depth renderbuffer, one data texture, and
+  // one backend-owned raw GL handle: every disposable kind destroy() must walk.
+  const rt = backend.createTexture('all', { width: 4, height: 4, format: 'rgba16f' })
+  renderer.properties.get(rt.target).__webglFramebuffer = {}
+  backend.ensureMeshDepth(rt.target)
+  const depthBuffer = renderbuffers.at(-1)
+  let targetDisposals = 0
+  rt.target.addEventListener('dispose', () => { targetDisposals += 1 })
+
+  backend.uploadDataTexture('grid', new Float32Array(16), 2, 2)
+  let dataDisposals = 0
+  backend.textures.get('grid').dataTexture.addEventListener('dispose', () => { dataDisposals += 1 })
+
+  backend.updateTextureFromSource('src', { width: 4, height: 4 })
+  const ownedHandle = backend.textures.get('src').externalGL
+  assert.ok(ownedHandle, 'updateTextureFromSource owns the raw GL texture')
+
+  backend.destroy()
+  assert.deepEqual(deletedRenderbuffers, [depthBuffer], 'depth renderbuffer deleted exactly once')
+  assert.deepEqual(deletedTextures, [ownedHandle], 'owned handle deleted exactly once')
+  assert.equal(targetDisposals, 1, 'target disposed exactly once')
+  assert.equal(dataDisposals, 1, 'data texture disposed exactly once')
+  assert.equal(backend.textures.size, 0, 'every id is released')
+  assert.equal(backend._meshDepth?.size ?? 0, 0, 'the depth cache is emptied')
+
+  // Pipeline cleanup can call destroy() twice (init failure, then a user dispose). The
+  // GL-level releases must not repeat: a second delete is a double-free on the context.
+  backend.destroy()
+  assert.deepEqual(deletedRenderbuffers, [depthBuffer], 'repeat destroy does not re-delete the renderbuffer')
+  assert.deepEqual(deletedTextures, [ownedHandle], 'repeat destroy does not re-delete the handle')
+  assert.equal(targetDisposals, 1)
+  assert.equal(dataDisposals, 1)
+})
+
+test('destroyTexture releases a record once and a repeat call for the freed id is a no-op', () => {
+  const { renderer, renderbuffers, deletedRenderbuffers, deletedTextures } = makeMockRenderer()
+  const backend = new ThreeBackend(renderer)
+
+  const rt = backend.createTexture('all', { width: 4, height: 4, format: 'rgba16f' })
+  renderer.properties.get(rt.target).__webglFramebuffer = {}
+  backend.ensureMeshDepth(rt.target)
+  const depthBuffer = renderbuffers.at(-1)
+  let targetDisposals = 0
+  rt.target.addEventListener('dispose', () => { targetDisposals += 1 })
+
+  backend.updateTextureFromSource('src', { width: 4, height: 4 })
+  const ownedHandle = backend.textures.get('src').externalGL
+
+  backend.destroyTexture('all')
+  backend.destroyTexture('all')
+  assert.equal(targetDisposals, 1, 'target disposed once across two calls')
+  assert.deepEqual(deletedRenderbuffers, [depthBuffer], 'depth renderbuffer deleted once')
+  assert.equal(backend.textures.has('all'), false, 'the id is released')
+
+  backend.destroyTexture('src')
+  backend.destroyTexture('src')
+  assert.deepEqual(deletedTextures, [ownedHandle], 'owned handle deleted once')
+
+  // A later backend destroy() must not resurrect the freed records.
+  backend.destroy()
+  assert.equal(targetDisposals, 1)
+  assert.deepEqual(deletedRenderbuffers, [depthBuffer])
+  assert.deepEqual(deletedTextures, [ownedHandle])
 })
